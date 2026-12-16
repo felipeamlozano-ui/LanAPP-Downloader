@@ -1,0 +1,10 @@
+{
+  "clipboard_mode": "popup",
+  "quick_download_dir": "C:\\Users\\Lan House\\.gemini\\antigravity\\scratch\\webhook_musicas\\downloads_rapidos",
+  "clients_dir": "C:\\Users\\Lan House\\.gemini\\antigravity\\scratch\\webhook_musicas\\clientes",
+  "default_quick_format": "MP3",
+  "popup_timeout_sec": 8,
+  "close_to_tray": true,
+  "fallback_direct_audio": true,
+  "max_concurrent_downloads": 2
+}

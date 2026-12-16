@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LanAPP</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Glass Bar -->
+    <header class="topbar glass-panel">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l12-2v13"/>
+            <circle cx="6" cy="18" r="3"/>
+            <circle cx="18" cy="16" r="3"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">LanAPP</span>
+          <span class="brand-sub">Media Studio</span>
+        </div>
+      </div>
+
+      <nav class="seg-nav" id="mainNav" role="tablist">
+        <div class="seg-indicator" id="navIndicator"></div>
+        <button class="seg-tab active" data-tab="url" role="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>URL</span>
+        </button>
+        <button class="seg-tab" data-tab="downloads" role="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+          <span>Downloads</span>
+          <span class="badge-count" id="dlBadge">0</span>
+        </button>
+        <button class="seg-tab" data-tab="config" role="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Ajustes</span>
+        </button>
+      </nav>
+
+      <div class="top-actions">
+        <button class="pill-btn accent-soft" id="btnExplore" title="Abrir navegador integrado">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+          <span>Explorar</span>
+        </button>
+        <button class="pill-btn" id="btnQuickDir" title="Abrir pasta Downloads Rápidos">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <span>Rápidos</span>
+        </button>
+        <button class="pill-btn" id="btnClientsDir" title="Abrir pasta de Clientes">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Clientes</span>
+        </button>
+        <button class="icon-btn" id="btnTheme" title="Alternar tema claro/escuro">
+          <svg id="themeIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Views -->
+    <main class="content-area">
+      <!-- View: URL -->
+      <section class="view active" id="view-url">
+        <div class="glass-card url-card">
+          <div class="form-row">
+            <div class="field grow">
+              <label for="clientName">Cliente ou Pasta de Destino</label>
+              <input id="clientName" type="text" class="glass-input" placeholder="Ex: Joao - Pen Drive (vazio = data e hora)">
+            </div>
+            <div class="field">
+              <label>Formato de Saída</label>
+              <div class="seg-control" id="fmtControl">
+                <button class="seg-opt active" data-fmt="MP3">MP3 Áudio</button>
+                <button class="seg-opt" data-fmt="MP4">MP4 Vídeo</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="url-options-row">
+            <div class="status-pill" id="clipStatusPill">
+              <span class="pulse-dot"></span>
+              <span id="clipStatusText">Captura Ctrl+C ativa</span>
+            </div>
+
+            <div class="playlist-bar">
+              <label class="pl-toggle">
+                <input type="checkbox" id="chkPlaylist">
+                <span>Expandir Playlist</span>
+              </label>
+              <div class="seg-control pl-limit-opts" id="plLimitOpts" style="display:none;">
+                <button class="seg-opt active" data-pl="0">Todos</button>
+                <button class="seg-opt" data-pl="50">50 primeiros</button>
+                <button class="seg-opt" data-pl="custom">Personalizado</button>
+              </div>
+              <input id="plCustomLimit" type="number" min="1" max="500" value="20" class="glass-input pl-num" style="display:none;" title="Quantidade de itens">
+            </div>
+          </div>
+
+          <div class="field grow-area">
+            <label for="linksBox">Links ou conversa do WhatsApp</label>
+            <textarea id="linksBox" class="glass-textarea" placeholder="Cole os links do YouTube, Instagram, Facebook, TikTok ou uma conversa inteira..."></textarea>
+          </div>
+
+          <div class="action-bar">
+            <div class="left-btns">
+              <button class="pill-btn" id="btnPaste">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+                <span>Colar</span>
+              </button>
+              <button class="pill-btn danger-soft" id="btnClear">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                <span>Limpar</span>
+              </button>
+            </div>
+            <button class="primary-btn" id="btnStart">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+              <span>Adicionar à Fila</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- View: Downloads -->
+      <section class="view" id="view-downloads">
+        <div class="glass-card dl-card">
+          <div class="dl-header">
+            <div>
+              <h2 id="dlSummaryTitle">Fila de Downloads</h2>
+              <p id="dlSummarySub" class="muted">Nenhum item na fila no momento</p>
+            </div>
+            <div class="dl-header-actions">
+              <button class="pill-btn" id="btnToggleQueue">Pausar Fila</button>
+              <button class="pill-btn" id="btnClearDone">Limpar Concluídos</button>
+            </div>
+          </div>
+          <div class="dl-list" id="dlList">
+            <div class="empty-state" id="dlEmpty">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+              <p>Copie qualquer link (Ctrl+C), use o Explorar ou cole na aba URL.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View: Config -->
+      <section class="view" id="view-config">
+        <div class="glass-card cfg-card">
+          <div class="cfg-scroll">
+            <div class="cfg-group">
+              <h3>Captura Global (Ctrl + C)</h3>
+              <p class="muted">Comportamento automático ao copiar um link fora do aplicativo</p>
+              <div class="seg-control wide" id="cfgClipMode">
+                <button class="seg-opt" data-mode="popup">Mini-Popup Flutuante</button>
+                <button class="seg-opt" data-mode="silent">Modo Silencioso</button>
+                <button class="seg-opt" data-mode="off">Desligado</button>
+              </div>
+            </div>
+
+            <div class="cfg-group">
+              <h3>Pasta Separada (Downloads Rápidos &amp; Explorar)</h3>
+              <p class="muted">Mantém seus downloads rápidos isolados da pasta de atendimento de clientes</p>
+              <div class="folder-picker">
+                <input id="cfgQuickDir" type="text" class="glass-input" readonly>
+                <button class="pill-btn" id="btnPickQuickDir">Alterar Pasta</button>
+              </div>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3>Formato Padrão (Modo Silencioso)</h3>
+                <p class="muted">Usado quando a captura silenciosa baixa automaticamente</p>
+              </div>
+              <div class="seg-control" id="cfgQuickFmt">
+                <button class="seg-opt" data-qfmt="MP3">MP3</button>
+                <button class="seg-opt" data-qfmt="MP4">MP4</button>
+              </div>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3>Downloads Simultâneos (Proteção de SSD)</h3>
+                <p class="muted">Limita escritas simultâneas para nunca travar o computador</p>
+              </div>
+              <div class="seg-control" id="cfgWorkers">
+                <button class="seg-opt" data-w="1">1 (Leve)</button>
+                <button class="seg-opt" data-w="2">2 (Equilibrado)</button>
+              </div>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3>Minimizar para a bandeja ao fechar</h3>
+                <p class="muted">Mantém a captura Ctrl+C e os downloads ativos em segundo plano</p>
+              </div>
+              <label class="ios-switch">
+                <input type="checkbox" id="cfgTray">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3>Extrair áudio direto quando não identificar música</h3>
+                <p class="muted">Evita erros em Reels, TikTok e áudios originais sem registro no Shazam</p>
+              </div>
+              <label class="ios-switch">
+                <input type="checkbox" id="cfgFallbackAudio">
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

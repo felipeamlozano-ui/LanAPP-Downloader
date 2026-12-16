@@ -1,0 +1,10 @@
+python-dotenv
+yt-dlp
+yt-dlp-ejs
+google-genai
+shazamio
+customtkinter
+pyperclip
+pillow
+pystray
+pywebview

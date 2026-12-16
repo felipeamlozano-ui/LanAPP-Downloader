@@ -1,0 +1,17 @@
+target/
+.venv/
+.env
+cookies.txt
+processados.db*
+clientes/
+downloads_rapidos/
+browser_profile/
+_temp/
+__pycache__/
+*.mp3
+*.mp4
+*.part
+*.ytdl
+*.exe
+colagem_*.pdf
+partes/
