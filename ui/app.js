@@ -5,6 +5,7 @@
     tab: "url",
     formato: "MP3",
     plMode: "0",
+    dlFilter: "all",
     cfg: null,
     queuePaused: false,
     items: new Map(),
@@ -35,12 +36,16 @@
     dlSummaryTitle: document.getElementById("dlSummaryTitle"),
     dlSummarySub: document.getElementById("dlSummarySub"),
     btnToggleQueue: document.getElementById("btnToggleQueue"),
+    btnRetryAll: document.getElementById("btnRetryAll"),
     clientName: document.getElementById("clientName"),
+    clientsList: document.getElementById("clientsList"),
     linksBox: document.getElementById("linksBox"),
     clipStatusText: document.getElementById("clipStatusText"),
     cfgQuickDir: document.getElementById("cfgQuickDir"),
     cfgTray: document.getElementById("cfgTray"),
     cfgFallbackAudio: document.getElementById("cfgFallbackAudio"),
+    cfgAgyModel: document.getElementById("cfgAgyModel"),
+    diagGrid: document.getElementById("diagGrid"),
     toast: document.getElementById("toast"),
   };
 
@@ -108,6 +113,34 @@
     els.cfgQuickDir.value = cfg.quick_download_dir || "";
     els.cfgTray.checked = Boolean(cfg.close_to_tray);
     els.cfgFallbackAudio.checked = Boolean(cfg.fallback_direct_audio);
+    if (cfg.theme === "dark" || cfg.theme === "light") {
+      document.documentElement.dataset.theme = cfg.theme;
+    }
+    document.querySelectorAll("#cfgMp3Bitrate .seg-opt").forEach((b) => {
+      b.classList.toggle("active", b.dataset.br === (cfg.mp3_bitrate || "192k"));
+    });
+    document.querySelectorAll("#cfgMp4Height .seg-opt").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.h) === Number(cfg.mp4_max_height || 720));
+    });
+    if (els.cfgAgyModel && document.activeElement !== els.cfgAgyModel) {
+      els.cfgAgyModel.value = cfg.agy_model || "";
+    }
+  }
+
+  function itemMatchesFilter(item) {
+    if (state.dlFilter === "active") {
+      return item.status === "NA FILA" || item.status === "BAIXANDO" || item.status === "PAUSADO";
+    }
+    if (state.dlFilter === "done") return item.status === "CONCLUÍDO";
+    if (state.dlFilter === "error") return item.status === "ERRO" || item.status === "CANCELADO";
+    return true;
+  }
+
+  function applyFilterVisibility() {
+    cardNodes.forEach((card, id) => {
+      const it = state.items.get(id);
+      card.style.display = !it || itemMatchesFilter(it) ? "" : "none";
+    });
   }
 
   function applyQueueState(paused) {
@@ -127,9 +160,15 @@
 
   function renderHeaderCount() {
     let ativos = 0;
+    let erros = 0;
     state.items.forEach((it) => {
       if (it.status === "NA FILA" || it.status === "BAIXANDO" || it.status === "PAUSADO") ativos += 1;
+      if (it.status === "ERRO") erros += 1;
     });
+    if (els.btnRetryAll) {
+      els.btnRetryAll.style.display = erros > 0 ? "inline-flex" : "none";
+      if (erros > 0) els.btnRetryAll.textContent = `Retentar Erros (${erros})`;
+    }
     const total = state.items.size;
     const badgeText = String(ativos > 0 ? ativos : total);
     let titleText;
@@ -272,6 +311,12 @@
 
   function updateCardElement(card, item) {
     const refs = card._refs;
+    const displayLabel = item.titulo_exibicao || item.url || "";
+    if (refs.url.textContent !== displayLabel) {
+      refs.url.textContent = displayLabel;
+      refs.url.title = item.url || displayLabel;
+    }
+    card.style.display = itemMatchesFilter(item) ? "" : "none";
     const msgText = item.mensagem || "";
     if (card._lastMsg !== msgText) {
       refs.msg.textContent = msgText;
@@ -398,7 +443,11 @@
 
   document.getElementById("btnTheme").addEventListener("click", () => {
     const html = document.documentElement;
-    html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
+    const next = html.dataset.theme === "dark" ? "light" : "dark";
+    html.dataset.theme = next;
+    if (window.pywebview && window.pywebview.api) {
+      window.pywebview.api.update_config({ theme: next });
+    }
   });
 
   document.getElementById("btnExplore").addEventListener("click", async () => {
@@ -473,6 +522,75 @@
     await window.pywebview.api.clear_completed();
   });
 
+  if (els.btnRetryAll) {
+    els.btnRetryAll.addEventListener("click", async () => {
+      const n = await window.pywebview.api.retry_all_failed();
+      showToast(n > 0 ? `${n} item(ns) re-enfileirado(s)` : "Nenhum erro para retentar");
+    });
+  }
+
+  document.querySelectorAll("#dlFilters .seg-opt").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.dlFilter = b.dataset.filter || "all";
+      document.querySelectorAll("#dlFilters .seg-opt").forEach((x) => x.classList.toggle("active", x === b));
+      applyFilterVisibility();
+    });
+  });
+
+  document.querySelectorAll("#cfgMp3Bitrate .seg-opt").forEach((b) => {
+    b.addEventListener("click", () => window.pywebview.api.update_config({ mp3_bitrate: b.dataset.br }));
+  });
+  document.querySelectorAll("#cfgMp4Height .seg-opt").forEach((b) => {
+    b.addEventListener("click", () => window.pywebview.api.update_config({ mp4_max_height: Number(b.dataset.h) }));
+  });
+  document.getElementById("btnSaveAgyModel").addEventListener("click", () => {
+    window.pywebview.api.update_config({ agy_model: els.cfgAgyModel.value.trim() });
+    showToast("Modelo agy atualizado!");
+  });
+
+  async function refreshClientsList() {
+    if (!els.clientsList || !window.pywebview || !window.pywebview.api) return;
+    try {
+      const list = await window.pywebview.api.get_clients();
+      els.clientsList.replaceChildren();
+      (list || []).forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c;
+        els.clientsList.appendChild(opt);
+      });
+    } catch (_) {}
+  }
+
+  document.getElementById("btnCheckDiag").addEventListener("click", async () => {
+    els.diagGrid.innerHTML = '<span class="diag-badge">Verificando...</span>';
+    try {
+      const d = await window.pywebview.api.get_diagnostics();
+      els.diagGrid.replaceChildren();
+      const mk = (ok, label) => {
+        const s = document.createElement("span");
+        s.className = "diag-badge " + (ok ? "ok" : "err");
+        s.textContent = label;
+        return s;
+      };
+      els.diagGrid.appendChild(mk(d.agy_ok, `agy CLI: ${d.agy_detail}`));
+      els.diagGrid.appendChild(mk(d.ytdlp_ok, `yt-dlp: ${d.ytdlp_detail}`));
+      els.diagGrid.appendChild(mk(d.ffmpeg_ok, `ffmpeg: ${d.ffmpeg_detail}`));
+      els.diagGrid.appendChild(mk(d.node_ok, d.node_ok ? "Node.js: OK" : "Node.js: ausente"));
+      els.diagGrid.appendChild(mk(d.gpu_encoder !== "indisponível", `GPU: ${d.gpu_encoder}`));
+    } catch (e) {
+      els.diagGrid.innerHTML = '<span class="diag-badge err">Erro ao verificar sistema</span>';
+    }
+  });
+
+  document.getElementById("btnCleanup").addEventListener("click", async () => {
+    try {
+      const r = await window.pywebview.api.cleanup_storage();
+      showToast(`Cache limpo & RAM otimizada (${r.freed_mb} MB liberados)`);
+    } catch (_) {
+      showToast("Erro ao limpar cache");
+    }
+  });
+
   document.querySelectorAll("#cfgClipMode .seg-opt").forEach((b) => {
     b.addEventListener("click", () => window.pywebview.api.update_config({ clipboard_mode: b.dataset.mode }));
   });
@@ -508,6 +626,7 @@
       }
       renderHeaderCount();
     }
+    refreshClientsList();
   }
 
   window.addEventListener("pywebviewready", init);

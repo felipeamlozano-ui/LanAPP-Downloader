@@ -1,19 +1,51 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::config::EnvConfig;
+use crate::db::Database;
 use crate::url_utils;
+
+#[derive(Debug, Clone)]
+pub struct DownloadOptions {
+    pub mp3_bitrate: String,
+    pub mp4_max_height: u32,
+    pub agy_model: Option<String>,
+    pub db: Option<Database>,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            mp3_bitrate: "192k".to_string(),
+            mp4_max_height: 720,
+            agy_model: None,
+            db: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemDiagnostics {
+    pub agy_ok: bool,
+    pub agy_detail: String,
+    pub ytdlp_ok: bool,
+    pub ytdlp_detail: String,
+    pub ffmpeg_ok: bool,
+    pub ffmpeg_detail: String,
+    pub node_ok: bool,
+    pub gpu_encoder: String,
+}
 
 #[cfg(windows)]
 const PROC_FLAGS: u32 = 0x0800_0000 | 0x0000_4000; // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
@@ -61,15 +93,24 @@ const PENALIZADOS_YT: &[&str] = &[
 ];
 
 static FFMPEG_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static AGY_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static GPU_ENCODER_CACHE: OnceLock<String> = OnceLock::new();
-static GEMINI_RATE_LOCK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static NODE_RUNTIME_CACHE: OnceLock<bool> = OnceLock::new();
+static TITLE_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+const MAX_TITLE_CACHE_ENTRIES: usize = 256;
 
 fn ffmpeg_semaphore() -> &'static Arc<Semaphore> {
     FFMPEG_SEM.get_or_init(|| Arc::new(Semaphore::new(1)))
 }
 
-fn gemini_rate_lock() -> &'static Mutex<Option<Instant>> {
-    GEMINI_RATE_LOCK.get_or_init(|| Mutex::new(None))
+fn agy_semaphore() -> &'static Arc<Semaphore> {
+    AGY_SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
+
+fn title_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    TITLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Clone)]
@@ -239,12 +280,14 @@ fn configure_std_cmd_flags(cmd: &mut std::process::Command) {
 }
 
 fn has_node_runtime() -> bool {
-    let mut cmd = std::process::Command::new("node");
-    cmd.arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_std_cmd_flags(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    *NODE_RUNTIME_CACHE.get_or_init(|| {
+        let mut cmd = std::process::Command::new("node");
+        cmd.arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_std_cmd_flags(&mut cmd);
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    })
 }
 
 fn append_common_ytdlp_args(
@@ -255,9 +298,10 @@ fn append_common_ytdlp_args(
 ) {
     args.extend([
         "--concurrent-fragments".to_string(),
-        "1".to_string(),
+        "4".to_string(),
         "--buffer-size".to_string(),
-        "1M".to_string(),
+        "256K".to_string(),
+        "--no-mtime".to_string(),
         "--retries".to_string(),
         "3".to_string(),
         "--fragment-retries".to_string(),
@@ -298,6 +342,123 @@ pub fn limpar_temp(base_dir: &Path) {
                 let _ = std::fs::remove_file(&p);
             }
         }
+    }
+}
+
+/// Remove apenas caches efêmeros do WebView2 sem tocar em cookies ou sessões logadas.
+pub fn limpar_cache_browser(base_dir: &Path) {
+    let _ = limpar_dir_caches_browser(base_dir);
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn limpar_dir_caches_browser(base_dir: &Path) -> u64 {
+    let eb_default = base_dir.join("browser_profile").join("EBWebView").join("Default");
+    let cache_dirs = [
+        eb_default.join("Cache"),
+        eb_default.join("Code Cache"),
+        eb_default.join("GPUCache"),
+        eb_default.join("Media Cache"),
+        eb_default.join("Service Worker").join("CacheStorage"),
+        base_dir.join("browser_profile").join("EBWebView").join("GrShaderCache"),
+        base_dir.join("browser_profile").join("EBWebView").join("ShaderCache"),
+    ];
+    let mut freed = 0u64;
+    for dir in cache_dirs {
+        if dir.is_dir() {
+            freed = freed.saturating_add(dir_size_bytes(&dir));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    freed
+}
+
+/// Limpa `_temp` + caches efêmeros do WebView2 e retorna o total aproximado de bytes liberados.
+pub fn limpar_caches_e_calcular_economia(base_dir: &Path) -> u64 {
+    let mut freed = 0u64;
+    let temp_dir = base_dir.join("_temp");
+    if temp_dir.is_dir() {
+        freed = freed.saturating_add(dir_size_bytes(&temp_dir));
+        limpar_temp(base_dir);
+    }
+    freed = freed.saturating_add(limpar_dir_caches_browser(base_dir));
+    freed
+}
+
+async fn probe_version_line(bin: &Path, arg: &str) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg(arg).stdout(Stdio::piped()).stderr(Stdio::null());
+    configure_cmd_flags(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub async fn check_system_health(env: &EnvConfig) -> SystemDiagnostics {
+    let (agy_ok, agy_detail) = match find_agy_bin(env) {
+        Some(bin) => {
+            let ver = probe_version_line(&bin, "--version")
+                .await
+                .unwrap_or_else(|| "instalado".to_string());
+            (true, format!("v{ver}"))
+        }
+        None => (false, "Não encontrado (instale agy CLI)".to_string()),
+    };
+
+    let (ytdlp_ok, ytdlp_detail) = match probe_version_line(Path::new("yt-dlp"), "--version").await {
+        Some(v) => (true, v),
+        None => (false, "Não encontrado no PATH".to_string()),
+    };
+
+    let (ffmpeg_ok, ffmpeg_detail) = match probe_version_line(Path::new("ffmpeg"), "-version").await {
+        Some(line) => {
+            let short = line.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+            (true, short)
+        }
+        None => (false, "Não encontrado no PATH".to_string()),
+    };
+
+    let node_ok = has_node_runtime();
+    let gpu_encoder = if ffmpeg_ok {
+        detect_gpu_encoder().to_string()
+    } else {
+        "indisponível".to_string()
+    };
+
+    SystemDiagnostics {
+        agy_ok,
+        agy_detail,
+        ytdlp_ok,
+        ytdlp_detail,
+        ffmpeg_ok,
+        ffmpeg_detail,
+        node_ok,
+        gpu_encoder,
     }
 }
 
@@ -493,8 +654,14 @@ async fn run_ffmpeg_serialized(args: &[String]) -> bool {
     }
 }
 
-async fn converter_para_mp3(origem: &Path, destino_mp3: &Path) -> bool {
-    let args = vec![
+async fn converter_para_mp3(
+    origem: &Path,
+    destino_mp3: &Path,
+    titulo_tag: Option<&str>,
+    bitrate: &str,
+) -> bool {
+    let br = if bitrate == "320k" { "320k" } else { "192k" };
+    let mut args = vec![
         "-y".to_string(),
         "-i".to_string(),
         origem.to_string_lossy().into_owned(),
@@ -502,11 +669,24 @@ async fn converter_para_mp3(origem: &Path, destino_mp3: &Path) -> bool {
         "-codec:a".to_string(),
         "libmp3lame".to_string(),
         "-b:a".to_string(),
-        "192k".to_string(),
+        br.to_string(),
+        "-id3v2_version".to_string(),
+        "3".to_string(),
         "-threads".to_string(),
         "2".to_string(),
-        destino_mp3.to_string_lossy().into_owned(),
     ];
+    if let Some(tag) = titulo_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((title, artist)) = url_utils::extrair_titulo_artista_par(tag) {
+            args.push("-metadata".to_string());
+            args.push(format!("title={title}"));
+            args.push("-metadata".to_string());
+            args.push(format!("artist={artist}"));
+        } else {
+            args.push("-metadata".to_string());
+            args.push(format!("title={tag}"));
+        }
+    }
+    args.push(destino_mp3.to_string_lossy().into_owned());
     if !run_ffmpeg_serialized(&args).await {
         return false;
     }
@@ -561,10 +741,19 @@ async fn run_ytdlp_download(
         if let Some(err) = stderr {
             let mut reader = BufReader::new(err).lines();
             while let Ok(Some(line)) = reader.next_line().await {
+                if buf.len() >= MAX_STDERR_BYTES {
+                    continue;
+                }
                 if !buf.is_empty() {
                     buf.push('\n');
                 }
-                buf.push_str(&line);
+                let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                if line.len() <= remaining {
+                    buf.push_str(&line);
+                } else {
+                    let cut: String = line.chars().take(remaining).collect();
+                    buf.push_str(&cut);
+                }
             }
         }
         buf
@@ -714,6 +903,7 @@ pub async fn baixar_mp3(
     nome_fallback: &str,
     base_dir: &Path,
     cookies: &CookieSource,
+    bitrate: &str,
     on_progress: Option<&ProgressFn>,
     cancel: &AtomicBool,
 ) -> Result<Option<PathBuf>, DownloadError> {
@@ -798,23 +988,31 @@ pub async fn baixar_mp3(
         .map(|e| e.eq_ignore_ascii_case("mp3"))
         .unwrap_or(false);
 
-    let mp3_src = if is_already_mp3 {
-        bruto
-    } else {
-        let mp3_tmp = tmp_dir.join("saida.mp3");
-        if !converter_para_mp3(&bruto, &mp3_tmp).await {
-            return Ok(None);
-        }
-        mp3_tmp
-    };
-
     let raw_name = if !nome_fallback.trim().is_empty() {
         nome_fallback
     } else {
         title_from_dl.as_deref().unwrap_or("")
     };
-    let clean = url_utils::sanitizar_texto(raw_name);
-    let stem = if clean.is_empty() { "musica" } else { &clean };
+    let clean = url_utils::limpar_titulo_midia(raw_name, true);
+    let stem = if clean.is_empty() || url_utils::eh_titulo_generico_plataforma(&clean) {
+        "musica"
+    } else {
+        &clean
+    };
+
+    let mp3_src = if is_already_mp3 {
+        bruto
+    } else {
+        let mp3_tmp = tmp_dir.join("saida.mp3");
+        let tag_opt = if stem != "musica" { Some(stem) } else { None };
+        if !converter_para_mp3(&bruto, &mp3_tmp, tag_opt, bitrate).await {
+            return Ok(None);
+        }
+        // Libera imediatamente o arquivo bruto do SSD antes de mover o MP3 final
+        let _ = tokio::fs::remove_file(&bruto).await;
+        mp3_tmp
+    };
+
     let final_path = unique_output_path(pasta, stem, "mp3");
 
     move_file_atomic(&mp3_src, &final_path)
@@ -835,6 +1033,9 @@ pub async fn baixar_mp3(
 pub async fn baixar_mp4_universal(
     url: &str,
     pasta: &Path,
+    nome_override: &str,
+    eh_musica_override: bool,
+    max_height: u32,
     base_dir: &Path,
     cookies: &CookieSource,
     on_progress: Option<&ProgressFn>,
@@ -852,11 +1053,15 @@ pub async fn baixar_mp4_universal(
     let attempts = montar_tentativas_ytdlp(eh_yt, cookies.is_available());
     let outtmpl = tmp_dir.join("raw.%(ext)s").to_string_lossy().into_owned();
 
-    let format_spec = "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]\
-        /bestvideo[height<=720][vcodec^=avc1]+bestaudio\
-        /best[height<=720][vcodec^=avc1]\
-        /bestvideo[height<=720]+bestaudio\
-        /best[height<=720]/bestvideo+bestaudio/best";
+    let mh = if max_height == 1080 { 1080 } else { 720 };
+    let max_width = if mh == 1080 { 1920 } else { 1280 };
+    let format_spec = format!(
+        "bestvideo[height<={mh}][vcodec^=avc1]+bestaudio[acodec^=mp4a]\
+         /bestvideo[height<={mh}][vcodec^=avc1]+bestaudio\
+         /best[height<={mh}][vcodec^=avc1]\
+         /bestvideo[height<={mh}]+bestaudio\
+         /best[height<={mh}]/bestvideo+bestaudio/best"
+    );
 
     let extra_args = vec![
         "-f".to_string(),
@@ -919,8 +1124,17 @@ pub async fn baixar_mp4_universal(
         return Ok(None);
     };
 
-    let clean = url_utils::sanitizar_texto(title_from_dl.as_deref().unwrap_or(""));
-    let stem = if clean.is_empty() { "video" } else { &clean };
+    let raw_title = if !nome_override.trim().is_empty() {
+        nome_override
+    } else {
+        title_from_dl.as_deref().unwrap_or("")
+    };
+    let clean = url_utils::limpar_titulo_midia(raw_title, eh_musica_override);
+    let stem = if clean.is_empty() || url_utils::eh_titulo_generico_plataforma(&clean) {
+        "video"
+    } else {
+        &clean
+    };
     let final_path = unique_output_path(pasta, stem, "mp4");
 
     let ext = bruto
@@ -972,6 +1186,8 @@ pub async fn baixar_mp4_universal(
                 "44100".to_string(),
                 "-ac".to_string(),
                 "2".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
                 "-threads".to_string(),
                 "2".to_string(),
                 convertido.to_string_lossy().into_owned(),
@@ -988,7 +1204,7 @@ pub async fn baixar_mp4_universal(
             cmd_args.extend(args_encoder_h264(encoder).into_iter().map(String::from));
             cmd_args.extend([
                 "-vf".to_string(),
-                "scale='min(1280,iw)':-2".to_string(),
+                format!("scale='min({max_width},iw)':-2"),
                 "-c:a".to_string(),
                 "aac".to_string(),
                 "-b:a".to_string(),
@@ -997,6 +1213,8 @@ pub async fn baixar_mp4_universal(
                 "44100".to_string(),
                 "-ac".to_string(),
                 "2".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
                 "-threads".to_string(),
                 "2".to_string(),
                 convertido.to_string_lossy().into_owned(),
@@ -1026,6 +1244,9 @@ pub async fn baixar_mp4_universal(
         }
         return Ok(Some(fallback_dst));
     }
+
+    // Libera imediatamente o arquivo bruto do SSD após conversão bem-sucedida
+    let _ = tokio::fs::remove_file(&bruto).await;
 
     move_file_atomic(&convertido, &final_path)
         .await
@@ -1178,7 +1399,7 @@ fn extrair_metadados_musica(info: &Value) -> (Option<String>, Option<String>, St
     (None, track_parcial, titulo, descricao)
 }
 
-pub fn limpar_resposta_gemini(bruta: &str) -> Option<String> {
+pub fn limpar_resposta_agy(bruta: &str) -> Option<String> {
     let last_line = bruta
         .lines()
         .map(str::trim)
@@ -1190,7 +1411,15 @@ pub fn limpar_resposta_gemini(bruta: &str) -> Option<String> {
         .trim()
         .to_string();
 
-    for prefix in ["música:", "musica:", "song:", "track:", "silent thoughts:"] {
+    for prefix in [
+        "música:",
+        "musica:",
+        "song:",
+        "track:",
+        "título:",
+        "titulo:",
+        "silent thoughts:",
+    ] {
         if texto.to_ascii_lowercase().starts_with(prefix) {
             texto = texto[prefix.len()..]
                 .trim()
@@ -1200,91 +1429,90 @@ pub fn limpar_resposta_gemini(bruta: &str) -> Option<String> {
         }
     }
 
-    if texto.is_empty() || texto.to_ascii_uppercase().contains("DESCONHECIDO") || texto.chars().count() > 80 {
+    if texto.is_empty()
+        || texto.to_ascii_uppercase().contains("DESCONHECIDO")
+        || url_utils::eh_titulo_generico_plataforma(&texto)
+        || texto.chars().count() > 90
+    {
         return None;
     }
     Some(texto)
 }
 
-async fn via_gemini(
-    client: &reqwest::Client,
-    api_key: &str,
-    titulo: &str,
-    descricao: &str,
-    pista_track: Option<&str>,
-) -> Option<String> {
-    if api_key.trim().is_empty()
-        || (titulo.trim().is_empty()
-            && descricao.trim().is_empty()
-            && pista_track.unwrap_or("").trim().is_empty())
-    {
-        return None;
+pub fn extrair_texto_resposta_agy(stdout: &str) -> String {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["result", "response", "text", "output", "content", "message"] {
+            if let Some(s) = json.get(key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+        if let Some(s) = json
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|v| v.as_str())
+        {
+            return s.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Localiza o executável `agy` do Antigravity CLI no PATH ou caminhos padrão do Windows.
+pub fn find_agy_bin(env: &EnvConfig) -> Option<PathBuf> {
+    if let Some(ref custom) = env.agy_bin {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
     }
 
-    let extra_track = pista_track
-        .map(|t| format!("\nFaixa parcial nos metadados: {t}"))
-        .unwrap_or_default();
+    let names = if cfg!(windows) {
+        vec!["agy.exe", "agy.cmd", "agy.bat", "agy"]
+    } else {
+        vec!["agy"]
+    };
 
-    let prompt = format!(
-        "Analise o título e a legenda abaixo de um post/vídeo. Se houver indicação clara do nome da música, \
-        artista ou trecho reconhecível de letra de música, responda APENAS no formato 'Nome da Musica - Artista'. \
-        Se a legenda for apenas texto pessoal/genérico sem pista confiável da música, responda exatamente \
-        'DESCONHECIDO'. Responda somente com o termo, sem explicações.\n\n\
-        Título: {titulo}\nLegenda: {descricao}{extra_track}"
-    );
-
-    let body = serde_json::json!({
-        "contents": [{ "parts": [{ "text": prompt }] }],
-        "generationConfig": {
-            "temperature": 0.1,
-            "thinkingConfig": { "thinkingBudget": 0 }
-        }
-    });
-
-    let modelos = ["gemini-2.5-flash-lite", "gemini-2.5-flash"];
-    let texto_relevante = descricao.trim().len() > 20;
-
-    for (idx, modelo) in modelos.iter().enumerate() {
-        {
-            let mut last = gemini_rate_lock().lock().await;
-            if let Some(prev) = *last {
-                let elapsed = prev.elapsed();
-                let min_interval = Duration::from_millis(4500);
-                if elapsed < min_interval {
-                    tokio::time::sleep(min_interval - elapsed).await;
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in &names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
                 }
             }
-            *last = Some(Instant::now());
         }
+    }
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
-        );
-        match client
-            .post(&url)
-            .json(&body)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                if let Ok(json) = resp.json::<Value>().await {
-                    let raw_text = json
-                        .pointer("/candidates/0/content/parts/0/text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if let Some(termo) = limpar_resposta_gemini(raw_text) {
-                        info!("[IA: {modelo}] Música identificada: {termo}");
-                        return Some(termo);
-                    }
-                    info!("[IA: {modelo}] Retornou DESCONHECIDO.");
-                    if idx == 0 && !texto_relevante {
-                        return None;
-                    }
-                }
-            }
-            Err(e) => {
-                warn!("[IA: {modelo}] Falha ({e}); tentando próximo modelo...");
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            candidates.push(l.join("Programs").join("antigravity").join("bin").join("agy.exe"));
+            candidates.push(l.join("Programs").join("antigravity").join("bin").join("agy.cmd"));
+            candidates.push(l.join("antigravity").join("bin").join("agy.exe"));
+            candidates.push(l.join("agy").join("bin").join("agy.exe"));
+            candidates.push(l.join("agy").join("agy.exe"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let u = PathBuf::from(profile);
+            candidates.push(u.join(".local").join("bin").join("agy.exe"));
+            candidates.push(u.join(".local").join("bin").join("agy.cmd"));
+            candidates.push(u.join(".gemini").join("antigravity").join("bin").join("agy.exe"));
+            candidates.push(u.join(".gemini").join("antigravity-cli").join("bin").join("agy.exe"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let a = PathBuf::from(appdata);
+            candidates.push(a.join("npm").join("agy.cmd"));
+        }
+        for c in candidates {
+            if c.is_file() {
+                return Some(c);
             }
         }
     }
@@ -1292,26 +1520,130 @@ async fn via_gemini(
     None
 }
 
+async fn via_agy(
+    env: &EnvConfig,
+    model_override: Option<&str>,
+    titulo: &str,
+    descricao: &str,
+    pista_track: Option<&str>,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    if titulo.trim().is_empty()
+        && descricao.trim().is_empty()
+        && pista_track.unwrap_or("").trim().is_empty()
+    {
+        return None;
+    }
+
+    let Some(agy_bin) = find_agy_bin(env) else {
+        warn!("[IA: agy] CLI 'agy' não encontrado. Instale via https://antigravity.google/cli/install.ps1 e faça login.");
+        return None;
+    };
+
+    let _permit = agy_semaphore().acquire().await.ok()?;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let desc_cut: String = descricao.chars().take(1200).collect();
+    let extra_track = pista_track
+        .map(|t| format!("\nFaixa parcial nos metadados: {t}"))
+        .unwrap_or_default();
+
+    let stdin_payload = format!("Título: {titulo}\nLegenda: {desc_cut}{extra_track}\n");
+
+    let static_prompt = "Analise o título e a legenda enviados em stdin de um post/vídeo. \
+        Se houver indicação clara do nome da música, artista ou trecho reconhecível de letra de música, \
+        responda APENAS no formato 'Nome da Musica - Artista'. \
+        Ignore textos genéricos como 'Video by ...' ou 'Reel by ...'. \
+        Se não houver pista confiável da música, responda exatamente 'DESCONHECIDO'. \
+        Responda somente com o termo, sem explicações.";
+
+    let mut cmd = Command::new(&agy_bin);
+    cmd.args(["-p", static_prompt, "--output-format", "json", "--print-timeout", "30s"]);
+    let chosen_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env.agy_model.as_deref());
+    if let Some(model) = chosen_model {
+        cmd.args(["--model", model]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_cmd_flags(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("[IA: agy] Falha ao iniciar '{}': {e}", agy_bin.display());
+            return None;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let wait_res = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output()) => res,
+        _ = async {
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        } => {
+            return None;
+        }
+    };
+
+    match wait_res {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let extracted = extrair_texto_resposta_agy(&stdout);
+            if let Some(termo) = limpar_resposta_agy(&extracted) {
+                info!("[IA: agy] Música identificada: {termo}");
+                return Some(termo);
+            }
+            info!("[IA: agy] Retornou DESCONHECIDO.");
+            None
+        }
+        Ok(Ok(output)) => {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let cut: String = err.chars().take(180).collect();
+            warn!("[IA: agy] Encerrou com status {:?}: {cut}", output.status.code());
+            None
+        }
+        Ok(Err(e)) => {
+            warn!("[IA: agy] Erro de I/O: {e}");
+            None
+        }
+        Err(_) => {
+            warn!("[IA: agy] Tempo esgotado (35s) aguardando resposta.");
+            None
+        }
+    }
+}
+
 pub fn via_heuristica_legenda(titulo: &str, descricao: &str) -> Option<String> {
     let combined = format!("{titulo}\n{descricao}");
     for linha in combined.lines() {
-        let low = linha.trim().to_ascii_lowercase();
-        if low.starts_with("video by ")
-            || low.starts_with("reel by ")
-            || low.starts_with("post by ")
-            || low.starts_with("photo by ")
-            || low.starts_with("foto by ")
+        let trimmed = linha.trim();
+        if trimmed.is_empty() || url_utils::eh_titulo_generico_plataforma(trimmed) {
+            continue;
+        }
+        let normalized_dash = trimmed
+            .replace('—', " - ")
+            .replace('–', " - ")
+            .replace(" | ", " - ");
+        if !normalized_dash.contains(" - ")
+            || normalized_dash.contains(". ")
+            || normalized_dash.contains("! ")
+            || normalized_dash.contains("? ")
         {
             continue;
         }
-        if !linha.contains(" - ")
-            || linha.contains(". ")
-            || linha.contains("! ")
-            || linha.contains("? ")
-        {
-            continue;
-        }
-        let cleaned_tokens: Vec<&str> = linha
+        let cleaned_tokens: Vec<&str> = normalized_dash
             .split_whitespace()
             .filter(|tok| {
                 !tok.starts_with("http://")
@@ -1320,11 +1652,42 @@ pub fn via_heuristica_legenda(titulo: &str, descricao: &str) -> Option<String> {
                     && !tok.starts_with('@')
             })
             .collect();
-        let limpa = url_utils::sanitizar_texto(&cleaned_tokens.join(" "));
+        let limpa = url_utils::limpar_titulo_midia(&cleaned_tokens.join(" "), true);
         let len = limpa.chars().count();
-        if (6..=75).contains(&len) {
+        if (6..=80).contains(&len) && !url_utils::eh_titulo_generico_plataforma(&limpa) {
             info!("[Fallback: Legenda] Termo extraído: {limpa}");
             return Some(limpa);
+        }
+    }
+    None
+}
+
+/// Quando um post (ex: Instagram) tem título genérico `"Video by ..."`, extrai a primeira
+/// frase limpa da legenda para evitar nomes de arquivo inúteis.
+pub fn fallback_titulo_legenda(titulo: &str, descricao: &str) -> Option<String> {
+    if !url_utils::eh_titulo_generico_plataforma(titulo) {
+        let clean = url_utils::limpar_titulo_midia(titulo, false);
+        if !clean.is_empty() && !url_utils::eh_titulo_generico_plataforma(&clean) {
+            return Some(clean);
+        }
+    }
+    for linha in descricao.lines() {
+        let trimmed = linha.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed
+            .split_whitespace()
+            .filter(|tok| {
+                !tok.starts_with("http://")
+                    && !tok.starts_with("https://")
+                    && !tok.starts_with('#')
+                    && !tok.starts_with('@')
+            })
+            .collect();
+        let clean = url_utils::limpar_titulo_midia(&tokens.join(" "), false);
+        if clean.chars().count() >= 4 && !url_utils::eh_titulo_generico_plataforma(&clean) {
+            return Some(clean);
         }
     }
     None
@@ -1432,6 +1795,7 @@ async fn baixar_mp3_youtube(
     pasta: &Path,
     base_dir: &Path,
     cookies: &CookieSource,
+    bitrate: &str,
     on_progress: Option<&ProgressFn>,
     cancel: &AtomicBool,
 ) -> Result<Option<PathBuf>, DownloadError> {
@@ -1440,7 +1804,18 @@ async fn baixar_mp3_youtube(
         if cancel.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
         }
-        match baixar_mp3(&candidato, pasta, termo, base_dir, cookies, on_progress, cancel).await {
+        match baixar_mp3(
+            &candidato,
+            pasta,
+            termo,
+            base_dir,
+            cookies,
+            bitrate,
+            on_progress,
+            cancel,
+        )
+        .await
+        {
             Ok(Some(path)) => return Ok(Some(path)),
             Ok(None) => continue,
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
@@ -1452,39 +1827,80 @@ async fn baixar_mp3_youtube(
     Ok(None)
 }
 
+struct IdentificacaoMidia {
+    musica: Option<String>,
+    titulo_fallback: Option<String>,
+}
+
 async fn identificar_musica_nao_youtube(
     url: &str,
     cookies: &CookieSource,
-    http_client: &reqwest::Client,
     env: &EnvConfig,
-) -> Option<String> {
-    let info = extrair_info(url, cookies).await.unwrap_or(Value::Null);
-    let (musica_meta, track_parcial, titulo, descricao) = extrair_metadados_musica(&info);
-    if let Some(m) = musica_meta {
-        info!("[Metadados] Música encontrada: {m}");
-        return Some(m);
+    opts: &DownloadOptions,
+    cancel: &AtomicBool,
+) -> IdentificacaoMidia {
+    if let Some(cached) = title_cache().lock().await.get(url).cloned() {
+        if cached.is_some() {
+            debug!("[Cache RAM] Música reaproveitada para {url}");
+            return IdentificacaoMidia {
+                musica: cached,
+                titulo_fallback: None,
+            };
+        }
     }
-
-    if let Some(ref key) = env.gemini_api_key {
-        if let Some(termo) = via_gemini(
-            http_client,
-            key,
-            &titulo,
-            &descricao,
-            track_parcial.as_deref(),
-        )
-        .await
-        {
-            return Some(termo);
+    if let Some(ref db) = opts.db {
+        if let Some((musica, titulo_fallback)) = db.get_cached_title(url) {
+            debug!("[Cache SQLite] Título reaproveitado para {url}");
+            if musica.is_some() || titulo_fallback.is_some() {
+                title_cache().lock().await.insert(url.to_string(), musica.clone());
+                return IdentificacaoMidia {
+                    musica,
+                    titulo_fallback,
+                };
+            }
         }
     }
 
-    if let Some(tp) = track_parcial {
+    let info = extrair_info(url, cookies).await.unwrap_or(Value::Null);
+    let (musica_meta, track_parcial, titulo, descricao) = extrair_metadados_musica(&info);
+    let titulo_fallback = fallback_titulo_legenda(&titulo, &descricao);
+
+    let identified = if let Some(m) = musica_meta {
+        info!("[Metadados] Música encontrada: {m}");
+        Some(m)
+    } else if let Some(termo) = via_agy(
+        env,
+        opts.agy_model.as_deref(),
+        &titulo,
+        &descricao,
+        track_parcial.as_deref(),
+        cancel,
+    )
+    .await
+    {
+        Some(termo)
+    } else if let Some(tp) = track_parcial {
         info!("[Metadados parciais] Usando nome da faixa: {tp}");
-        return Some(tp);
+        Some(tp)
+    } else {
+        via_heuristica_legenda(&titulo, &descricao)
+    };
+
+    {
+        let mut cache = title_cache().lock().await;
+        if cache.len() >= MAX_TITLE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(url.to_string(), identified.clone());
+    }
+    if let Some(ref db) = opts.db {
+        db.put_cached_title(url, identified.as_deref(), titulo_fallback.as_deref());
     }
 
-    via_heuristica_legenda(&titulo, &descricao)
+    IdentificacaoMidia {
+        musica: identified,
+        titulo_fallback,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1498,6 +1914,7 @@ pub async fn processar_link(
     cookies: &CookieSource,
     http_client: &reqwest::Client,
     env: &EnvConfig,
+    opts: &DownloadOptions,
     on_progress: Option<ProgressFn>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<PathBuf>, DownloadError> {
@@ -1519,25 +1936,44 @@ pub async fn processar_link(
         return Err(DownloadError::Cancelled);
     }
 
+    let eh_yt = url_utils::eh_youtube(&url_resolvida);
+
     let result = if fmt == "MP4" {
-        info!("[{cliente}] Baixando e convertendo MP4 universal: {url_resolvida}");
+        let (nome_override, eh_musica_override) = if eh_yt {
+            (String::new(), false)
+        } else {
+            if let Some(ref cb) = on_progress {
+                cb(0.06, "Obtendo título/música...".to_string());
+            }
+            let ident = identificar_musica_nao_youtube(&url_resolvida, cookies, env, opts, &cancel).await;
+            if let Some(m) = ident.musica {
+                (m, true)
+            } else {
+                (ident.titulo_fallback.unwrap_or_default(), false)
+            }
+        };
+        info!("[{cliente}] Baixando e convertendo MP4 universal ({}p): {url_resolvida}", opts.mp4_max_height);
         baixar_mp4_universal(
             &url_resolvida,
             pasta,
+            &nome_override,
+            eh_musica_override,
+            opts.mp4_max_height,
             base_dir,
             cookies,
             on_progress.as_ref(),
             &cancel,
         )
         .await
-    } else if url_utils::eh_youtube(&url_resolvida) {
-        info!("[{cliente}] Baixando áudio do YouTube: {url_resolvida}");
+    } else if eh_yt {
+        info!("[{cliente}] Baixando áudio do YouTube ({}): {url_resolvida}", opts.mp3_bitrate);
         baixar_mp3(
             &url_resolvida,
             pasta,
             "",
             base_dir,
             cookies,
+            &opts.mp3_bitrate,
             on_progress.as_ref(),
             &cancel,
         )
@@ -1545,13 +1981,13 @@ pub async fn processar_link(
     } else {
         info!("[{cliente}] Analisando vídeo/reel: {url_resolvida}");
         if let Some(ref cb) = on_progress {
-            cb(0.10, "Identificando música...".to_string());
+            cb(0.10, "Identificando música via agy...".to_string());
         }
-        let termo = identificar_musica_nao_youtube(&url_resolvida, cookies, http_client, env).await;
+        let ident = identificar_musica_nao_youtube(&url_resolvida, cookies, env, opts, &cancel).await;
         if cancel.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
         }
-        if let Some(t) = termo {
+        if let Some(t) = ident.musica {
             info!("[{cliente}] Buscando no YouTube: {t}");
             if let Some(ref cb) = on_progress {
                 cb(0.35, format!("Identificada: {t}"));
@@ -1561,6 +1997,7 @@ pub async fn processar_link(
                 pasta,
                 base_dir,
                 cookies,
+                &opts.mp3_bitrate,
                 on_progress.as_ref(),
                 &cancel,
             )
@@ -1570,12 +2007,14 @@ pub async fn processar_link(
             if let Some(ref cb) = on_progress {
                 cb(0.35, "Extraindo áudio direto do vídeo...".to_string());
             }
+            let fallback_name = ident.titulo_fallback.as_deref().unwrap_or("");
             baixar_mp3(
                 &url_resolvida,
                 pasta,
-                "",
+                fallback_name,
                 base_dir,
                 cookies,
+                &opts.mp3_bitrate,
                 on_progress.as_ref(),
                 &cancel,
             )
@@ -1681,16 +2120,25 @@ mod tests {
     }
 
     #[test]
-    fn test_heuristica_e_gemini_cleanup() {
+    fn test_heuristica_e_agy_cleanup() {
         assert_eq!(
-            via_heuristica_legenda("Post", "Bohemian Rhapsody - Queen\n#rock"),
+            via_heuristica_legenda("Video by fulano", "Bohemian Rhapsody - Queen\n#rock"),
             Some("Bohemian Rhapsody - Queen".to_string())
         );
         assert_eq!(
-            limpar_resposta_gemini("Música: `Shape of You - Ed Sheeran`"),
+            fallback_titulo_legenda("Video by fulano", "Show incrível na praia ontem #verao"),
+            Some("Show incrivel na praia ontem".to_string())
+        );
+        assert_eq!(
+            limpar_resposta_agy("Música: `Shape of You - Ed Sheeran`"),
             Some("Shape of You - Ed Sheeran".to_string())
         );
-        assert_eq!(limpar_resposta_gemini("DESCONHECIDO"), None);
+        assert_eq!(
+            extrair_texto_resposta_agy(r#"{"result":"Evidencias - Chitaozinho e Xororo"}"#),
+            "Evidencias - Chitaozinho e Xororo"
+        );
+        assert_eq!(limpar_resposta_agy("Video by fulano"), None);
+        assert_eq!(limpar_resposta_agy("DESCONHECIDO"), None);
     }
 
     #[test]

@@ -592,3 +592,18 @@ html[data-theme="dark"] body {
 }
 
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* Filters & Diagnostics */
+.dl-filters { align-self: flex-start; margin-top: 2px; }
+.dl-filters .seg-opt { height: 28px; padding: 0 12px; font-size: 12px; }
+.diag-card { display: flex; flex-direction: column; gap: 10px; }
+.diag-actions { display: flex; gap: 8px; }
+.diag-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.diag-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 11px; border-radius: 999px;
+  font-size: 12px; font-weight: 600;
+  background: rgba(120, 120, 128, 0.14); color: var(--muted);
+}
+.diag-badge.ok { background: rgba(16, 185, 129, 0.16); color: #059669; }
+.diag-badge.err { background: rgba(239, 68, 68, 0.16); color: #dc2626; }

@@ -68,7 +68,8 @@
           <div class="form-row">
             <div class="field grow">
               <label for="clientName">Cliente ou Pasta de Destino</label>
-              <input id="clientName" type="text" class="glass-input" placeholder="Ex: Joao - Pen Drive (vazio = data e hora)">
+              <input id="clientName" type="text" list="clientsList" class="glass-input" placeholder="Ex: Joao - Pen Drive (vazio = data e hora)">
+              <datalist id="clientsList"></datalist>
             </div>
             <div class="field">
               <label>Formato de Saída</label>
@@ -132,9 +133,16 @@
               <p id="dlSummarySub" class="muted">Nenhum item na fila no momento</p>
             </div>
             <div class="dl-header-actions">
+              <button class="pill-btn danger-soft" id="btnRetryAll" style="display:none;">Retentar Erros</button>
               <button class="pill-btn" id="btnToggleQueue">Pausar Fila</button>
               <button class="pill-btn" id="btnClearDone">Limpar Concluídos</button>
             </div>
+          </div>
+          <div class="dl-filters seg-control" id="dlFilters">
+            <button class="seg-opt active" data-filter="all">Todos</button>
+            <button class="seg-opt" data-filter="active">Ativos</button>
+            <button class="seg-opt" data-filter="done">Concluídos</button>
+            <button class="seg-opt" data-filter="error">Erros</button>
           </div>
           <div class="dl-list" id="dlList">
             <div class="empty-state" id="dlEmpty">
@@ -210,6 +218,53 @@
                 <input type="checkbox" id="cfgFallbackAudio">
                 <span class="slider"></span>
               </label>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3>Qualidade MP3</h3>
+                <p class="muted">Taxa de bits da conversão de áudio (ID3v2.3 incluído)</p>
+              </div>
+              <div class="seg-control" id="cfgMp3Bitrate">
+                <button class="seg-opt" data-br="192k">192 kbps</button>
+                <button class="seg-opt" data-br="320k">320 kbps</button>
+              </div>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3>Qualidade Máxima MP4</h3>
+                <p class="muted">720p economiza espaço e converte mais rápido; 1080p para Full HD</p>
+              </div>
+              <div class="seg-control" id="cfgMp4Height">
+                <button class="seg-opt" data-h="720">720p Rápido</button>
+                <button class="seg-opt" data-h="1080">1080p Full HD</button>
+              </div>
+            </div>
+
+            <div class="cfg-group">
+              <h3>Modelo do Antigravity CLI (<code>agy</code>)</h3>
+              <p class="muted">Opcional — deixe vazio para usar o modelo padrão rápido do seu plano</p>
+              <div class="folder-picker">
+                <input id="cfgAgyModel" type="text" class="glass-input" placeholder="Ex: vazio = padrão automático">
+                <button class="pill-btn" id="btnSaveAgyModel">Salvar</button>
+              </div>
+            </div>
+
+            <div class="cfg-group diag-card">
+              <div class="row-between">
+                <div>
+                  <h3>Saúde do Sistema &amp; Manutenção</h3>
+                  <p class="muted">Status dos motores locais e limpeza segura de cache SSD/RAM</p>
+                </div>
+                <div class="diag-actions">
+                  <button class="pill-btn" id="btnCheckDiag">Verificar</button>
+                  <button class="pill-btn accent-soft" id="btnCleanup">Limpar Cache &amp; RAM</button>
+                </div>
+              </div>
+              <div class="diag-grid" id="diagGrid">
+                <span class="diag-badge">Clique em Verificar para checar agy, yt-dlp, ffmpeg e GPU.</span>
+              </div>
             </div>
           </div>
         </div>

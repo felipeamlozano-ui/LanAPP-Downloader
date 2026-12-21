@@ -401,6 +401,8 @@ mod tests {
             phone_number_id: None,
             base_url: None,
             gemini_api_key: None,
+            agy_bin: None,
+            agy_model: None,
             cookies_file: None,
             cookies_from_browser: None,
         };

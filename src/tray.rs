@@ -94,6 +94,15 @@ impl TrayController {
     pub fn update_clipboard_label(&self, mode: &str) {
         self.clipboard_item.set_text(clipboard_label(mode));
     }
+
+    pub fn update_tooltip(&self, downloading: usize, queued: usize) {
+        let tip = if downloading == 0 && queued == 0 {
+            "LanAPP - Músicas & Vídeos".to_string()
+        } else {
+            format!("LanAPP — {downloading} baixando · {queued} na fila")
+        };
+        let _ = self._tray.set_tooltip(Some(tip));
+    }
 }
 
 fn clipboard_label(mode: &str) -> &'static str {

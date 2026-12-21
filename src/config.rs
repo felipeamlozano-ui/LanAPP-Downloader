@@ -15,6 +15,10 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     pub fallback_direct_audio: bool,
     pub max_concurrent_downloads: usize,
+    pub theme: String,
+    pub mp3_bitrate: String,
+    pub mp4_max_height: u32,
+    pub agy_model: String,
 }
 
 impl Default for AppConfig {
@@ -50,6 +54,10 @@ impl AppConfig {
             close_to_tray: true,
             fallback_direct_audio: true,
             max_concurrent_downloads: 2,
+            theme: "light".to_string(),
+            mp3_bitrate: "192k".to_string(),
+            mp4_max_height: 720,
+            agy_model: String::new(),
         }
     }
 
@@ -66,6 +74,16 @@ impl AppConfig {
         }
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 3);
         self.popup_timeout_sec = self.popup_timeout_sec.clamp(3, 30);
+        if self.theme != "dark" {
+            self.theme = "light".to_string();
+        }
+        if self.mp3_bitrate != "320k" {
+            self.mp3_bitrate = "192k".to_string();
+        }
+        if self.mp4_max_height != 1080 {
+            self.mp4_max_height = 720;
+        }
+        self.agy_model = self.agy_model.trim().to_string();
     }
 
     pub fn load(path: &Path, base: &Path) -> Self {
@@ -126,6 +144,18 @@ impl AppConfig {
         if let Some(v) = obj.get("max_concurrent_downloads").and_then(|v| v.as_u64()) {
             self.max_concurrent_downloads = v as usize;
         }
+        if let Some(v) = obj.get("theme").and_then(|v| v.as_str()) {
+            self.theme = v.to_string();
+        }
+        if let Some(v) = obj.get("mp3_bitrate").and_then(|v| v.as_str()) {
+            self.mp3_bitrate = v.to_string();
+        }
+        if let Some(v) = obj.get("mp4_max_height").and_then(|v| v.as_u64()) {
+            self.mp4_max_height = v as u32;
+        }
+        if let Some(v) = obj.get("agy_model").and_then(|v| v.as_str()) {
+            self.agy_model = v.to_string();
+        }
         self.normalize();
     }
 
@@ -165,6 +195,8 @@ pub struct EnvConfig {
     pub phone_number_id: Option<String>,
     pub base_url: Option<String>,
     pub gemini_api_key: Option<String>,
+    pub agy_bin: Option<String>,
+    pub agy_model: Option<String>,
     pub cookies_file: Option<String>,
     pub cookies_from_browser: Option<String>,
 }
@@ -192,6 +224,8 @@ impl EnvConfig {
             phone_number_id: non_empty_env("PHONE_NUMBER_ID"),
             base_url: non_empty_env("BASE_URL"),
             gemini_api_key: non_empty_env("GEMINI_API_KEY"),
+            agy_bin: non_empty_env("AGY_BIN"),
+            agy_model: non_empty_env("AGY_MODEL"),
             cookies_file: non_empty_env("COOKIES_FILE"),
             cookies_from_browser: non_empty_env("COOKIES_FROM_BROWSER"),
         }
@@ -228,12 +262,26 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = AppConfig::load(&cfg_path, &base);
+        let mut cfg = AppConfig::load(&cfg_path, &base);
         assert_eq!(cfg.clipboard_mode, "popup");
         assert_eq!(cfg.default_quick_format, "MP3");
         assert_eq!(cfg.popup_timeout_sec, 30);
         assert_eq!(cfg.max_concurrent_downloads, 1);
         assert!(!cfg.close_to_tray);
+        assert_eq!(cfg.theme, "light");
+        assert_eq!(cfg.mp3_bitrate, "192k");
+        assert_eq!(cfg.mp4_max_height, 720);
+
+        cfg.apply_patch(serde_json::json!({
+            "theme": "dark",
+            "mp3_bitrate": "320k",
+            "mp4_max_height": 1080,
+            "agy_model": "gemini-3.1-pro"
+        }));
+        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.mp3_bitrate, "320k");
+        assert_eq!(cfg.mp4_max_height, 1080);
+        assert_eq!(cfg.agy_model, "gemini-3.1-pro");
 
         let _ = std::fs::remove_dir_all(&base);
     }

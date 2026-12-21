@@ -2,13 +2,15 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, Notify, Semaphore};
 use uuid::Uuid;
 
 use crate::config::EnvConfig;
-use crate::downloader::{self, CookieSource, DownloadError, ProgressFn};
+use crate::db::{Database, PendingQueueRecord};
+use crate::downloader::{self, CookieSource, DownloadError, DownloadOptions, ProgressFn};
 use crate::url_utils;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,7 @@ pub struct DownloadItemSnapshot {
     pub status: ItemStatus,
     pub progresso: f32,
     pub mensagem: String,
+    pub titulo_exibicao: Option<String>,
     pub arquivo_final: Option<String>,
 }
 
@@ -76,6 +79,7 @@ struct QueueItem {
     status: ItemStatus,
     progresso: f32,
     mensagem: String,
+    titulo_exibicao: Option<String>,
     arquivo_final: Option<PathBuf>,
     paused: bool,
     cancel: Arc<AtomicBool>,
@@ -94,6 +98,7 @@ impl QueueItem {
             status: self.status,
             progresso: self.progresso,
             mensagem: self.mensagem.clone(),
+            titulo_exibicao: self.titulo_exibicao.clone(),
             arquivo_final: self
                 .arquivo_final
                 .as_ref()
@@ -121,6 +126,9 @@ struct QueueState {
     max_concurrent: usize,
     active_workers: usize,
     fallback_direct_audio: bool,
+    mp3_bitrate: String,
+    mp4_max_height: u32,
+    agy_model: Option<String>,
 }
 
 impl QueueState {
@@ -175,6 +183,7 @@ pub struct DownloadQueue {
     env: EnvConfig,
     cookies: CookieSource,
     http_client: reqwest::Client,
+    db: Option<Database>,
 }
 
 impl DownloadQueue {
@@ -183,6 +192,16 @@ impl DownloadQueue {
         fallback_direct_audio: bool,
         base_dir: PathBuf,
         env: EnvConfig,
+    ) -> Arc<Self> {
+        Self::new_with_db(max_concurrent_downloads, fallback_direct_audio, base_dir, env, None)
+    }
+
+    pub fn new_with_db(
+        max_concurrent_downloads: usize,
+        fallback_direct_audio: bool,
+        base_dir: PathBuf,
+        env: EnvConfig,
+        db: Option<Database>,
     ) -> Arc<Self> {
         let max_c = max_concurrent_downloads.clamp(1, 3);
         let cookies = CookieSource::detect(&base_dir, &env);
@@ -198,6 +217,9 @@ impl DownloadQueue {
                 max_concurrent: max_c,
                 active_workers: 0,
                 fallback_direct_audio,
+                mp3_bitrate: "192k".to_string(),
+                mp4_max_height: 720,
+                agy_model: None,
             }),
             semaphore: Mutex::new(Arc::new(Semaphore::new(max_c))),
             notify: Notify::new(),
@@ -206,6 +228,7 @@ impl DownloadQueue {
             env,
             cookies,
             http_client: reqwest::Client::new(),
+            db,
         });
 
         let weak = Arc::downgrade(&queue);
@@ -246,6 +269,94 @@ impl DownloadQueue {
     pub async fn set_fallback_direct_audio(&self, enabled: bool) {
         let mut st = self.state.lock().await;
         st.fallback_direct_audio = enabled;
+    }
+
+    pub async fn set_quality_options(
+        &self,
+        mp3_bitrate: &str,
+        mp4_max_height: u32,
+        agy_model: &str,
+    ) {
+        let mut st = self.state.lock().await;
+        st.mp3_bitrate = if mp3_bitrate == "320k" {
+            "320k".to_string()
+        } else {
+            "192k".to_string()
+        };
+        st.mp4_max_height = if mp4_max_height == 1080 { 1080 } else { 720 };
+        let trimmed = agy_model.trim();
+        st.agy_model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    /// Restaura itens pendentes salvos no SQLite. Inicia a fila pausada por segurança.
+    pub async fn restore_pending_from_db(&self) -> usize {
+        let Some(ref db) = self.db else {
+            return 0;
+        };
+        let records = db.load_pending_items();
+        if records.is_empty() {
+            return 0;
+        }
+        let count = records.len();
+        {
+            let mut st = self.state.lock().await;
+            st.paused_global = true;
+            for rec in records {
+                if st.items.contains_key(&rec.id) {
+                    continue;
+                }
+                let plataforma = url_utils::identificar_plataforma(&rec.url).to_string();
+                let status = if rec.paused {
+                    ItemStatus::Pausado
+                } else {
+                    ItemStatus::Aguardando
+                };
+                let mensagem = if rec.paused {
+                    "Pausado (restaurado)".to_string()
+                } else {
+                    format!("Na fila (restaurado) • {}", rec.formato)
+                };
+                let item = QueueItem {
+                    id: rec.id.clone(),
+                    url: rec.url,
+                    pasta: rec.pasta,
+                    cliente: rec.cliente,
+                    formato: rec.formato,
+                    origem: rec.origem,
+                    plataforma,
+                    status,
+                    progresso: 0.0,
+                    mensagem,
+                    titulo_exibicao: None,
+                    arquivo_final: None,
+                    paused: rec.paused,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                };
+                st.items.insert(rec.id.clone(), item);
+                st.pending.push_back(rec.id);
+            }
+        }
+        self.emit(QueueEvent::QueuePausedChanged(true));
+        count
+    }
+
+    pub async fn counts_summary(&self) -> (usize, usize) {
+        let st = self.state.lock().await;
+        let downloading = st
+            .items
+            .values()
+            .filter(|it| it.status == ItemStatus::Baixando)
+            .count();
+        let queued = st
+            .items
+            .values()
+            .filter(|it| it.status == ItemStatus::Aguardando)
+            .count();
+        (downloading, queued)
     }
 
     pub async fn is_paused(&self) -> bool {
@@ -297,24 +408,54 @@ impl DownloadQueue {
         origem: impl Into<String>,
     ) -> DownloadItemSnapshot {
         let url_str = url.into();
+        let pasta_str = pasta.into();
+        let cliente_str = cliente.into();
+        let origem_str = origem.into();
         let fmt = {
             let f = formato.into().trim().to_ascii_uppercase();
             if f.is_empty() { "MP3".to_string() } else { f }
         };
+
+        // Deduplicação inteligente: se o mesmo link + formato + pasta já estiver ativo, reaproveita o snapshot
+        {
+            let st = self.state.lock().await;
+            if let Some(existing) = st.items.values().find(|it| {
+                it.status.is_active()
+                    && it.url == url_str
+                    && it.formato == fmt
+                    && it.pasta == pasta_str
+            }) {
+                return existing.snapshot();
+            }
+        }
+
         let id = Uuid::new_v4().simple().to_string()[..10].to_string();
         let plataforma = url_utils::identificar_plataforma(&url_str).to_string();
+
+        if let Some(ref db) = self.db {
+            db.save_pending_item(&PendingQueueRecord {
+                id: id.clone(),
+                url: url_str.clone(),
+                pasta: pasta_str.clone(),
+                cliente: cliente_str.clone(),
+                formato: fmt.clone(),
+                origem: origem_str.clone(),
+                paused: false,
+            });
+        }
 
         let item = QueueItem {
             id: id.clone(),
             url: url_str,
-            pasta: pasta.into(),
-            cliente: cliente.into(),
+            pasta: pasta_str,
+            cliente: cliente_str,
             formato: fmt.clone(),
-            origem: origem.into(),
+            origem: origem_str,
             plataforma,
             status: ItemStatus::Aguardando,
             progresso: 0.0,
             mensagem: format!("Na fila • {fmt}"),
+            titulo_exibicao: None,
             arquivo_final: None,
             paused: false,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -372,6 +513,9 @@ impl DownloadQueue {
             item.mensagem = "Pausado na fila".to_string();
             item.snapshot()
         };
+        if let Some(ref db) = self.db {
+            db.set_pending_paused(item_id, true);
+        }
         self.emit(QueueEvent::ItemUpdated(snap));
         self.notify.notify_waiters();
         true
@@ -395,6 +539,9 @@ impl DownloadQueue {
             }
             snap
         };
+        if let Some(ref db) = self.db {
+            db.set_pending_paused(item_id, false);
+        }
         self.emit(QueueEvent::ItemUpdated(snap));
         self.notify.notify_waiters();
         true
@@ -428,6 +575,9 @@ impl DownloadQueue {
                 item.snapshot()
             }
         };
+        if let Some(ref db) = self.db {
+            db.remove_pending_item(item_id);
+        }
         self.emit(QueueEvent::ItemUpdated(snap));
         self.notify.notify_waiters();
         true
@@ -445,6 +595,9 @@ impl DownloadQueue {
             true
         };
         if existed {
+            if let Some(ref db) = self.db {
+                db.remove_pending_item(item_id);
+            }
             self.emit(QueueEvent::ItemRemoved(item_id.to_string()));
             self.notify.notify_waiters();
         }
@@ -510,10 +663,39 @@ impl DownloadQueue {
             (snap, st.ordered_ids())
         };
 
+        if let Some(ref db) = self.db {
+            db.save_pending_item(&PendingQueueRecord {
+                id: snap.id.clone(),
+                url: snap.url.clone(),
+                pasta: snap.pasta.clone(),
+                cliente: snap.cliente.clone(),
+                formato: snap.formato.clone(),
+                origem: snap.origem.clone(),
+                paused: false,
+            });
+        }
         self.emit(QueueEvent::ItemUpdated(snap.clone()));
         self.emit(QueueEvent::OrderChanged(order));
         self.notify.notify_waiters();
         Some(snap)
+    }
+
+    pub async fn retry_all_failed(&self) -> usize {
+        let failed_ids: Vec<String> = {
+            let st = self.state.lock().await;
+            st.items
+                .iter()
+                .filter(|(_, it)| it.status == ItemStatus::Erro)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut count = 0usize;
+        for id in failed_ids {
+            if self.retry_item(&id).await.is_some() {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub async fn clear_completed(&self) -> Vec<String> {
@@ -606,9 +788,15 @@ impl DownloadQueue {
     }
 
     async fn process_item(self: &Arc<Self>, item_id: &str) {
-        let (url, pasta, cliente, formato, cancel, fallback_direct_audio, start_snap, order) = {
+        let (url, pasta, cliente, formato, cancel, fallback_direct_audio, dl_opts, start_snap, order) = {
             let mut st = self.state.lock().await;
             let fallback_direct_audio = st.fallback_direct_audio;
+            let dl_opts = DownloadOptions {
+                mp3_bitrate: st.mp3_bitrate.clone(),
+                mp4_max_height: st.mp4_max_height,
+                agy_model: st.agy_model.clone(),
+                db: self.db.clone(),
+            };
             let Some(item) = st.items.get_mut(item_id) else {
                 return;
             };
@@ -618,6 +806,9 @@ impl DownloadQueue {
                 item.mensagem = "Cancelado pelo usuário".to_string();
                 let snap = item.snapshot();
                 drop(st);
+                if let Some(ref db) = self.db {
+                    db.remove_pending_item(item_id);
+                }
                 self.emit(QueueEvent::ItemUpdated(snap));
                 return;
             }
@@ -631,10 +822,11 @@ impl DownloadQueue {
                 item.formato.clone(),
                 Arc::clone(&item.cancel),
                 fallback_direct_audio,
+                dl_opts,
                 item.snapshot(),
             );
             let order = st.ordered_ids();
-            (tup.0, tup.1, tup.2, tup.3, tup.4, tup.5, tup.6, order)
+            (tup.0, tup.1, tup.2, tup.3, tup.4, tup.5, tup.6, tup.7, order)
         };
 
         self.emit(QueueEvent::ItemUpdated(start_snap));
@@ -642,7 +834,31 @@ impl DownloadQueue {
 
         let queue_for_cb = Arc::clone(self);
         let id_for_cb = item_id.to_string();
+        let last_emit = Arc::new(std::sync::Mutex::new((Option::<Instant>::None, String::new())));
         let on_progress: ProgressFn = Arc::new(move |pct: f32, msg: String| {
+            let now = Instant::now();
+            let stage_changed;
+            let should_emit = {
+                if let Ok(mut guard) = last_emit.lock() {
+                    let prev_time = guard.0;
+                    stage_changed = guard.1 != msg && !msg.starts_with("Baixando...");
+                    let elapsed_ok = prev_time
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(120))
+                        .unwrap_or(true);
+                    if pct >= 0.99 || stage_changed || elapsed_ok {
+                        guard.0 = Some(now);
+                        guard.1 = msg.clone();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if !should_emit {
+                return;
+            }
             let q = Arc::clone(&queue_for_cb);
             let id = id_for_cb.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -653,6 +869,12 @@ impl DownloadQueue {
                             return;
                         };
                         it.progresso = pct.clamp(0.0, 1.0);
+                        if let Some(title) = msg.strip_prefix("Identificada: ") {
+                            let t = title.trim();
+                            if !t.is_empty() {
+                                it.titulo_exibicao = Some(t.to_string());
+                            }
+                        }
                         it.mensagem = msg;
                         it.snapshot()
                     };
@@ -671,10 +893,15 @@ impl DownloadQueue {
             &self.cookies,
             &self.http_client,
             &self.env,
+            &dl_opts,
             Some(on_progress),
             Arc::clone(&cancel),
         )
         .await;
+
+        if let Some(ref db) = self.db {
+            db.remove_pending_item(item_id);
+        }
 
         let (final_snap, order, is_done) = {
             let mut st = self.state.lock().await;
@@ -693,6 +920,11 @@ impl DownloadQueue {
                         .and_then(|n| n.to_str())
                         .unwrap_or("arquivo")
                         .to_string();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !stem.trim().is_empty() {
+                            item.titulo_exibicao = Some(stem.to_string());
+                        }
+                    }
                     item.status = ItemStatus::Concluido;
                     item.progresso = 1.0;
                     item.arquivo_final = Some(path);
@@ -720,6 +952,47 @@ impl DownloadQueue {
         if is_done {
             self.emit(QueueEvent::ItemDone(final_snap));
         }
+
+        // Auto-poda histórico antigo para manter RAM enxuta em uso contínuo
+        let pruned_ids = {
+            let mut st = self.state.lock().await;
+            const MAX_HISTORY: usize = 500;
+            let mut removed = Vec::new();
+            if st.history_order.len() > MAX_HISTORY {
+                let excess = st.history_order.len() - MAX_HISTORY;
+                let old_history = std::mem::take(&mut st.history_order);
+                let mut kept = Vec::with_capacity(old_history.len());
+                let mut dropped = 0usize;
+                for hid in old_history {
+                    if dropped < excess {
+                        let removable = st
+                            .items
+                            .get(&hid)
+                            .map(|it| {
+                                matches!(
+                                    it.status,
+                                    ItemStatus::Concluido
+                                        | ItemStatus::Cancelado
+                                        | ItemStatus::Duplicado
+                                )
+                            })
+                            .unwrap_or(true);
+                        if removable {
+                            st.items.remove(&hid);
+                            removed.push(hid);
+                            dropped += 1;
+                            continue;
+                        }
+                    }
+                    kept.push(hid);
+                }
+                st.history_order = kept;
+            }
+            removed
+        };
+        for rid in pruned_ids {
+            self.emit(QueueEvent::ItemRemoved(rid));
+        }
     }
 }
 
@@ -735,6 +1008,8 @@ mod tests {
             phone_number_id: None,
             base_url: None,
             gemini_api_key: None,
+            agy_bin: None,
+            agy_model: None,
             cookies_file: None,
             cookies_from_browser: None,
         }
@@ -785,5 +1060,31 @@ mod tests {
         assert!(q.get_item(&a.id).await.is_none());
 
         q.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_queue_dedup_and_sqlite_restore() {
+        let base = std::env::temp_dir().join("webhook_musicas_q_dedup");
+        let db = Database::open_in_memory().unwrap();
+        let q = DownloadQueue::new_with_db(1, true, base.clone(), test_env(), Some(db.clone()));
+        q.pause_queue().await;
+
+        let first = q
+            .enqueue("https://youtu.be/dup1", "./clientes/A", "A", "MP3", "manual")
+            .await;
+        let second = q
+            .enqueue("https://youtu.be/dup1", "./clientes/A", "A", "MP3", "manual")
+            .await;
+        assert_eq!(first.id, second.id);
+        assert_eq!(q.count_active().await, 1);
+        q.shutdown().await;
+
+        // Restaura em nova instância da fila (deve iniciar pausada por segurança)
+        let q2 = DownloadQueue::new_with_db(1, true, base, test_env(), Some(db));
+        let restored = q2.restore_pending_from_db().await;
+        assert_eq!(restored, 1);
+        assert!(q2.is_paused().await);
+        assert_eq!(q2.counts_summary().await, (0, 1));
+        q2.shutdown().await;
     }
 }

@@ -163,6 +163,16 @@ fn pick_folder_dialog(initial: &Path) -> Option<String> {
     }
 }
 
+fn trim_process_memory() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
 fn main() {
     if !ensure_single_instance() {
         return;
@@ -171,7 +181,7 @@ fn main() {
     set_app_user_model_id();
     std::env::set_var(
         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        "--disk-cache-size=52428800 --media-cache-size=33554432",
+        "--disk-cache-size=33554432 --media-cache-size=16777216 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-default-apps --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
     );
 
     tracing_subscriber::fmt()
@@ -190,6 +200,7 @@ fn main() {
 
     let config = Arc::new(RwLock::new(cfg.clone()));
     let db = Database::open(&base_dir.join("processados.db")).expect("SQLite init failed");
+    let db_for_shutdown = db.clone();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -198,12 +209,21 @@ fn main() {
 
     let queue = rt.block_on(async {
         downloader::limpar_temp(&base_dir);
-        DownloadQueue::new(
+        downloader::limpar_cache_browser(&base_dir);
+        let q = DownloadQueue::new_with_db(
             cfg.max_concurrent_downloads,
             cfg.fallback_direct_audio,
             base_dir.clone(),
             env.clone(),
-        )
+            Some(db.clone()),
+        );
+        q.set_quality_options(&cfg.mp3_bitrate, cfg.mp4_max_height, &cfg.agy_model)
+            .await;
+        let restored = q.restore_pending_from_db().await;
+        if restored > 0 {
+            info!("Fila restaurada do SQLite: {restored} itens pendentes (iniciada pausada por segurança).");
+        }
+        q
     });
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -309,6 +329,7 @@ fn main() {
         Arc::clone(&config),
         config_path.clone(),
         base_dir.clone(),
+        env.clone(),
         proxy.clone(),
     )
     .expect("Falha ao criar WebView principal");
@@ -330,12 +351,15 @@ fn main() {
                 if let Some(bw) = &browser_win {
                     if bw.window.id() == window_id {
                         browser_win = None; // Destrói WebView e libera 100% da RAM
+                        downloader::limpar_cache_browser(&base_dir);
+                        trim_process_memory();
                         return;
                     }
                 }
                 if let Some(pw) = &popup_win {
                     if pw.window.id() == window_id {
                         popup_win = None;
+                        trim_process_memory();
                         return;
                     }
                 }
@@ -349,6 +373,7 @@ fn main() {
                     if close_to_tray || active > 0 {
                         main_window.set_visible(false);
                         main_visible = false;
+                        trim_process_memory();
                     } else {
                         let _ = proxy.send_event(UserEvent::Shutdown);
                     }
@@ -507,10 +532,12 @@ fn main() {
                         return;
                     }
                     let p = proxy.clone();
+                    let cur_theme = config.read().unwrap().theme.clone();
                     match browser::create_browser_window(
                         elwt,
                         &base_dir,
                         url_opt.as_deref(),
+                        &cur_theme,
                         move |cmd| {
                             let _ = p.send_event(UserEvent::BrowserIpc(cmd));
                         },
@@ -531,8 +558,31 @@ fn main() {
                 UserEvent::BrowserIpc(cmd) => match cmd {
                     BrowserIpcCommand::GoHome => {
                         if let Some(bw) = &browser_win {
-                            browser::load_home(&bw.webview);
+                            let cur_theme = config.read().unwrap().theme.clone();
+                            browser::load_home(&bw.webview, &cur_theme);
                         }
+                    }
+                    BrowserIpcCommand::GetClients { id } => {
+                        let dir = {
+                            let c = config.read().unwrap();
+                            c.clients_dir_path(&base_dir)
+                                .unwrap_or_else(|_| base_dir.join("clientes"))
+                        };
+                        let mut clients = Vec::new();
+                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                            for entry in entries.flatten() {
+                                if entry.path().is_dir() {
+                                    if let Some(name) = entry.file_name().to_str() {
+                                        clients.push(name.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        clients.sort();
+                        let val = serde_json::to_string(&clients).unwrap_or_else(|_| "[]".into());
+                        let _ = proxy.send_event(UserEvent::EvalBrowser(format!(
+                            "window.__lanapp_explore_resolve({id}, true, {val});"
+                        )));
                     }
                     BrowserIpcCommand::SyncCookies { id } => {
                         let msg = if let Some(bw) = &browser_win {
@@ -559,6 +609,7 @@ fn main() {
                         target_url,
                         is_playlist,
                         limit,
+                        cliente,
                     } => {
                         let mut url = target_url.trim().to_string();
                         if let Some(bw) = &browser_win {
@@ -586,12 +637,24 @@ fn main() {
                         let cfg_ref = Arc::clone(&config);
                         let base = base_dir.clone();
                         let p = proxy.clone();
+                        let cliente_clean = url_utils::sanitizar_texto(&cliente);
 
                         rt.spawn(async move {
-                            let quick_dir = {
+                            let (dest_dir, dest_label) = {
                                 let c = cfg_ref.read().unwrap();
-                                c.quick_dir(&base)
-                                    .unwrap_or_else(|_| base.join("downloads_rapidos"))
+                                if !cliente_clean.is_empty() {
+                                    let cd = c
+                                        .clients_dir_path(&base)
+                                        .unwrap_or_else(|_| base.join("clientes"));
+                                    let folder = cd.join(&cliente_clean);
+                                    let _ = std::fs::create_dir_all(&folder);
+                                    (folder, cliente_clean.clone())
+                                } else {
+                                    let qd = c
+                                        .quick_dir(&base)
+                                        .unwrap_or_else(|_| base.join("downloads_rapidos"));
+                                    (qd, "Captura Rápida".to_string())
+                                }
                             };
                             if is_playlist {
                                 let lim = if limit > 0 { Some(limit) } else { None };
@@ -602,8 +665,8 @@ fn main() {
                                 match q
                                     .enqueue_playlist(
                                         &url,
-                                        &quick_dir,
-                                        "Explorar Playlist",
+                                        &dest_dir,
+                                        &dest_label,
                                         &fmt,
                                         "browser",
                                         lim,
@@ -625,13 +688,17 @@ fn main() {
                             } else {
                                 q.enqueue(
                                     url,
-                                    quick_dir.to_string_lossy().into_owned(),
-                                    "Captura Rápida",
+                                    dest_dir.to_string_lossy().into_owned(),
+                                    &dest_label,
                                     &fmt,
                                     "browser",
                                 )
                                 .await;
-                                let msg = format!("{fmt} na fila!");
+                                let msg = if !cliente_clean.is_empty() {
+                                    format!("{fmt} -> {dest_label}!")
+                                } else {
+                                    format!("{fmt} na fila!")
+                                };
                                 let val = serde_json::to_string(&msg).unwrap();
                                 let _ = p.send_event(UserEvent::EvalBrowser(format!(
                                     "window.__lanapp_explore_resolve({id}, true, {val});"
@@ -654,6 +721,10 @@ fn main() {
                 }
 
                 UserEvent::Queue(qev) => {
+                    if let Some(t) = &tray {
+                        let (dl, qd) = rt.block_on(queue.counts_summary());
+                        t.update_tooltip(dl, qd);
+                    }
                     if !main_visible {
                         return;
                     }
@@ -719,6 +790,8 @@ fn main() {
                     popup_win = None;
                     rt.block_on(queue.shutdown());
                     downloader::limpar_temp(&base_dir);
+                    downloader::limpar_cache_browser(&base_dir);
+                    db_for_shutdown.checkpoint_and_trim();
                     *control_flow = ControlFlow::Exit;
                 }
             },
@@ -762,6 +835,7 @@ fn build_main_webview(
     config: Arc<RwLock<AppConfig>>,
     config_path: PathBuf,
     base_dir: PathBuf,
+    env: EnvConfig,
     proxy: EventLoopProxy<UserEvent>,
 ) -> anyhow::Result<WebView> {
     const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -794,6 +868,7 @@ fn build_main_webview(
             let cfg_ref = Arc::clone(&config);
             let cfg_path = config_path.clone();
             let base = base_dir.clone();
+            let env_c = env.clone();
             let p = proxy.clone();
 
             handle.spawn(async move {
@@ -804,6 +879,7 @@ fn build_main_webview(
                     &cfg_ref,
                     &cfg_path,
                     &base,
+                    &env_c,
                     &p,
                 )
                 .await;
@@ -834,6 +910,7 @@ async fn handle_main_ipc(
     config: &Arc<RwLock<AppConfig>>,
     config_path: &Path,
     base_dir: &Path,
+    env: &EnvConfig,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> anyhow::Result<Value> {
     match method {
@@ -964,6 +1041,20 @@ async fn handle_main_ipc(
             let id = args.first().and_then(|v| v.as_str()).unwrap_or("");
             Ok(json!(queue.retry_item(id).await.is_some()))
         }
+        "retry_all_failed" => {
+            let n = queue.retry_all_failed().await;
+            Ok(json!(n))
+        }
+        "get_diagnostics" => {
+            let diag = downloader::check_system_health(env).await;
+            Ok(serde_json::to_value(diag)?)
+        }
+        "cleanup_storage" => {
+            let freed_bytes = downloader::limpar_caches_e_calcular_economia(base_dir);
+            trim_process_memory();
+            let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+            Ok(json!({ "freed_bytes": freed_bytes, "freed_mb": (freed_mb * 10.0).round() / 10.0 }))
+        }
         "clear_completed" => {
             queue.clear_completed().await;
             Ok(Value::Null)
@@ -1038,6 +1129,13 @@ async fn handle_main_ipc(
             queue
                 .set_fallback_direct_audio(updated.fallback_direct_audio)
                 .await;
+            queue
+                .set_quality_options(
+                    &updated.mp3_bitrate,
+                    updated.mp4_max_height,
+                    &updated.agy_model,
+                )
+                .await;
             let _ = proxy.send_event(UserEvent::ConfigUpdated(updated.clone()));
             Ok(serde_json::to_value(&updated)?)
         }
@@ -1100,6 +1198,9 @@ const MAIN_BRIDGE_JS: &str = r#"
     'move_top',
     'move_up',
     'retry_item',
+    'retry_all_failed',
+    'get_diagnostics',
+    'cleanup_storage',
     'clear_completed',
     'open_quick_dir',
     'open_clients_dir',

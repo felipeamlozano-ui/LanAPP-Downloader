@@ -8,6 +8,8 @@ use url::Url;
 static LINK_RE: OnceLock<Regex> = OnceLock::new();
 static GENERIC_URL_RE: OnceLock<Regex> = OnceLock::new();
 static PLAYLIST_CHANNEL_RE: OnceLock<Regex> = OnceLock::new();
+static MUSIC_NOISE_RE: OnceLock<Regex> = OnceLock::new();
+static INLINE_URL_RE: OnceLock<Regex> = OnceLock::new();
 
 fn link_re() -> &'static Regex {
     LINK_RE.get_or_init(|| {
@@ -27,6 +29,19 @@ fn playlist_channel_re() -> &'static Regex {
         Regex::new(r"(?i)youtube\.com/(?:@[\w.\-]+|c/[\w.\-]+|channel/[\w\-]+|user/[\w.\-]+)/(?:videos|playlists|streams)")
             .expect("PLAYLIST_CHANNEL_RE valid")
     })
+}
+
+fn music_noise_re() -> &'static Regex {
+    MUSIC_NOISE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)[\(\[\{]\s*(?:official\s+(?:music\s+)?video|official\s+audio|official\s+lyric(?:s)?\s+video|official\s+visualizer|music\s+video|lyric(?:s)?(?:\s+video)?|clipe\s+oficial|v[ií]deo\s+oficial|[aá]udio\s+oficial|letra|visualizer|hd|4k|8k|mv|prod\.?[^\)\]\}]*)\s*[\)\]\}]",
+        )
+        .expect("MUSIC_NOISE_RE valid")
+    })
+}
+
+fn inline_url_re() -> &'static Regex {
+    INLINE_URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://\S+"#).expect("INLINE_URL_RE valid"))
 }
 
 const SHORT_HOSTS: &[&str] = &["fb.watch", "vm.tiktok.com", "vt.tiktok.com", "instagr.am"];
@@ -205,6 +220,127 @@ pub fn limpar_nome_arquivo(nome: &str) -> String {
     }
 }
 
+/// Detecta títulos genéricos de plataformas sociais (ex: "Video by usuario", "Reel by ...", "Áudio original").
+pub fn eh_titulo_generico_plataforma(titulo: &str) -> bool {
+    let t = titulo.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_lowercase();
+    const PREFIXES: &[&str] = &[
+        "video by ",
+        "reel by ",
+        "post by ",
+        "photo by ",
+        "foto by ",
+        "clip by ",
+        "story by ",
+        "instagram video",
+        "instagram post",
+        "instagram reel",
+        "tiktok video",
+        "facebook video",
+        "facebook reel",
+    ];
+    if PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "video",
+        "reel",
+        "post",
+        "photo",
+        "foto",
+        "watch",
+        "shorts",
+        "audio original",
+        "áudio original",
+        "original audio",
+        "original sound",
+        "som original",
+        "na",
+    ];
+    EXACT.contains(&low.as_str())
+}
+
+/// Limpa títulos de música ou vídeo preservando leitura natural e o separador ` - `.
+/// Quando `eh_musica` é `true`, também remove ruídos comuns como `(Official Video)`, `[Clipe Oficial]`, `(Lyrics)`, etc.
+pub fn limpar_titulo_midia(raw: &str, eh_musica: bool) -> String {
+    let without_urls = inline_url_re().replace_all(raw, " ");
+    let mut normalized = String::with_capacity(without_urls.len());
+    for ch in without_urls.chars() {
+        match ch {
+            '—' | '–' | '―' | '−' => normalized.push_str(" - "),
+            '|' | '/' | '\\' | ':' => normalized.push(' '),
+            '<' | '>' | '"' | '*' | '?' => {}
+            '\r' | '\n' | '\t' => normalized.push(' '),
+            _ if ch.is_control() => {}
+            _ => {
+                // Remove emojis/símbolos decorativos mantendo letras latinas/acentos, números e pontuação segura
+                let mapped = fold_latin_char(ch);
+                if mapped.is_ascii_alphanumeric()
+                    || matches!(mapped, ' ' | '-' | '(' | ')' | '[' | ']' | '&' | '\'' | '.' | ',' | '!' | '+' | '#')
+                {
+                    normalized.push(mapped);
+                }
+            }
+        }
+    }
+
+    let stage = if eh_musica {
+        music_noise_re().replace_all(&normalized, " ").into_owned()
+    } else {
+        normalized
+    };
+
+    // Remove hashtags sobrando (mantendo texto antes) e limpa múltiplos espaços / hífens soltos
+    let tokens: Vec<&str> = stage
+        .split_whitespace()
+        .filter(|tok| !tok.starts_with('#'))
+        .collect();
+
+    let mut out = tokens.join(" ");
+    while out.contains("  ") {
+        out = out.replace("  ", " ");
+    }
+    while out.contains(" - - ") {
+        out = out.replace(" - - ", " - ");
+    }
+    out = out
+        .trim_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == ',')
+        .to_string();
+
+    truncate_word_boundary(&out, 110)
+}
+
+/// Separa `"Musica - Artista"` (quando presente) para gravação de tags ID3/metadata.
+pub fn extrair_titulo_artista_par(texto: &str) -> Option<(String, String)> {
+    let mut parts = texto.splitn(2, " - ");
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    if first.is_empty() || second.is_empty() {
+        return None;
+    }
+    Some((first.to_string(), second.to_string()))
+}
+
+fn truncate_word_boundary(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    if let Some(pos) = head.rfind(' ') {
+        if pos > max_chars / 2 {
+            return head[..pos]
+                .trim_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == ',')
+                .to_string();
+        }
+    }
+    head.trim_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == ',')
+        .to_string()
+}
+
 fn fold_latin_char(ch: char) -> char {
     match ch {
         'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
@@ -315,5 +451,26 @@ mod tests {
             "Musica Legal Joao Maria Ao Vivo"
         );
         assert_eq!(limpar_nome_arquivo("🎵🔥✨"), "arquivo");
+    }
+
+    #[test]
+    fn test_titulo_midia_e_genericos() {
+        assert!(eh_titulo_generico_plataforma("Video by joaosilva"));
+        assert!(eh_titulo_generico_plataforma("Reel by dj.maria"));
+        assert!(eh_titulo_generico_plataforma("Áudio original"));
+        assert!(!eh_titulo_generico_plataforma("Bohemian Rhapsody - Queen"));
+
+        assert_eq!(
+            limpar_titulo_midia("Shape of You — Ed Sheeran (Official Music Video) #pop 🎵", true),
+            "Shape of You - Ed Sheeran"
+        );
+        assert_eq!(
+            limpar_titulo_midia("Como Configurar OBS Studio 2026 | Tutorial Completo", false),
+            "Como Configurar OBS Studio 2026 Tutorial Completo"
+        );
+        assert_eq!(
+            extrair_titulo_artista_par("Evidencias - Chitaozinho e Xororo"),
+            Some(("Evidencias".to_string(), "Chitaozinho e Xororo".to_string()))
+        );
     }
 }

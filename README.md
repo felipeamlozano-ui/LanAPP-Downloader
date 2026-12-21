@@ -1,39 +1,92 @@
-# LanAPP (`webhook_musicas`)
+# LanAPP Downloader — Media Studio (Rust)
 
-Aplicativo desktop nativo em Rust para captura, fila e download de músicas e vídeos (MP3/MP4) com suporte a YouTube, Instagram, TikTok, Facebook, SoundCloud, navegador integrado, captura automática via clipboard e webhook do WhatsApp Cloud API.
+Aplicativo desktop nativo em **Rust** (`tao` + `wry` + `tokio` + `axum` + `rusqlite`) para captura, fila resiliente e download rápido de músicas (`MP3` com tags ID3v2.3) e vídeos (`MP4` universal com aceleração por GPU).
 
-## Requisitos
+## Principais Recursos
 
-- Rust (`stable-x86_64-pc-windows-gnu` ou MSVC)
-- `yt-dlp`, `ffmpeg` e `node` disponíveis no `PATH` (ou na pasta do projeto)
-- Microsoft Edge WebView2 Runtime (pré-instalado no Windows 10/11)
+### 1. Identificação Musical via Antigravity CLI (`agy`)
+- Substitui chamadas REST pagas pela API do Google pelo CLI oficial **`agy`**, usando a cota do seu plano Antigravity.
+- Execução headless segura (`agy -p ... --output-format json --print-timeout 30s`) enviando título/legenda via `stdin` (sem limites de linha de comando nem falhas de escaping em `.cmd`).
+- Concorrência controlada (`Semaphore(2)`) com **cache duplo (RAM + SQLite)** com TTL de 30 dias para evitar chamadas repetidas.
+- Fallback automático para metadados oficiais (`track`/`artist`) e heurística de legenda quando `agy` não está disponível.
 
-## Build e Execução
+### 2. Tratamento Inteligente de Títulos
+- **YouTube MP4**: preserva o título limpo do vídeo do YouTube.
+- **YouTube MP3**: remove ruídos como `(Official Video)`, `[Clipe Oficial]`, `(Lyrics)`, `(Visualizer)` e `(HD/4K)`.
+- **Instagram / TikTok / Facebook**: identifica `Musica - Artista` ou extrai a primeira frase limpa da legenda, evitando arquivos salvos como `Video by usuario`.
+- Grava metadados **ID3v2.3** (`title` e `artist`) diretamente na conversão para MP3.
 
-O arquivo `.cargo/config.toml` já configura `-C link-self-contained=yes` para builds `x86_64-pc-windows-gnu`.
+### 3. Navegador Integrado **Explorar Pro**
+- **Omnibox editável** (`Ctrl+L`) com busca direta no YouTube ou na Web.
+- **Detector SPA** (`pushState`/`replaceState`/`popstate`) com badge da plataforma e botão contextual **Playlist**.
+- **Seletor rápido de destino** (`Rápidos` ou qualquer pasta de **Cliente**).
+- **Auto-sync inteligente de cookies** com debounce de 15s por domínio autenticável.
+- **Popup Shield** contra abas/janelas invasivas e tema Claro/Escuro sincronizado com o app.
+- **Atalhos**:
+  - `Ctrl+L` — Focar barra de endereço/busca
+  - `Ctrl+Shift+M` — Baixar áudio **MP3** da página
+  - `Ctrl+Shift+V` — Baixar vídeo **MP4** da página
+  - `Ctrl+Shift+H` — Ocultar / exibir barra flutuante
+  - `Alt+←` / `Alt+→` — Voltar / Avançar
+
+### 4. Gerenciamento de SSD, Memória (RAM) e Fila Resiliente
+- **Fila persistente no SQLite** (`WAL`, `temp_store=MEMORY`, `cache_size=-4000`, `journal_size_limit=1MB`). Ao reabrir com itens pendentes, a fila inicia pausada por segurança.
+- **Deduplicação inteligente** de itens ativos (`url + formato + pasta`).
+- **Auto-poda de histórico** em RAM acima de 500 itens finalizados e **throttle de progresso** (120 ms).
+- **WebView2 enxuto**: cache em disco limitado a `32 MB`, mídia a `16 MB`, sem cache de shader em disco, `SetProcessWorkingSetSize` ao ocultar na bandeja ou fechar janelas auxiliares.
+- **Remoção imediata** do arquivo temporário bruto logo após conversão `ffmpeg`.
+- **`yt-dlp` otimizado**: `--concurrent-fragments 4`, `--buffer-size 256K`, `--no-mtime` e cache do runtime `Node.js` (`OnceLock`).
+- **`ffmpeg` acelerado por GPU**: detecção automática de `h264_amf`, `h264_nvenc`, `h264_qsv` ou `h264_mf` (fallback `libx264`), além de `-movflags +faststart` nos MP4.
+
+### 5. Qualidade, Filtros & Saúde do Sistema
+- **Aba URL**: autocomplete de clientes (`<datalist>`), expansão de playlists e captura global via `Ctrl+C` (mini-popup flutuante, silencioso ou desligado).
+- **Aba Downloads**: filtros (`Todos`, `Ativos`, `Concluídos`, `Erros`), botão **`Retentar Erros`** e título real da música/vídeo nos cards.
+- **Aba Ajustes**:
+  - Qualidade **MP3** (`192 kbps` / `320 kbps`) e **MP4** (`720p Rápido` / `1080p Full HD`).
+  - Modelo **`agy`** opcional (vazio = padrão automático do plano).
+  - Painel **Saúde do Sistema** (`agy`, `yt-dlp`, `ffmpeg`, `Node.js`, GPU encoder).
+  - Botão **Limpar Cache & RAM** com relatório de MB liberados.
+- **Bandeja do Windows**: tooltip dinâmico com contagem (`baixando · na fila`).
+
+## Pré-requisitos
+
+- **Windows 10/11** com WebView2 Runtime (já presente no Windows moderno)
+- **`yt-dlp`** e **`ffmpeg`** no `PATH`
+- **Node.js** (opcional, recomendado para extração YouTube)
+- **Antigravity CLI (`agy`)** (opcional, recomendado para identificação musical via plano pago):
+  ```powershell
+  irm https://antigravity.google/cli/install.ps1 | iex
+  & "$env:LOCALAPPDATA\agy\bin\agy.exe"
+  ```
+
+## Como Executar
 
 ```powershell
-# Executar testes unitários
-cargo test
-
-# Compilar versão otimizada (LTO thin, strip, opt-level="s")
-cargo build --release
-
-# Executar diretamente
-.\target\release\webhook_musicas.exe
+.\iniciar.bat
 ```
 
-Ou simplesmente execute `iniciar.bat`, que inicia `target\release\webhook_musicas.exe` (ou compila automaticamente via `cargo build --release` caso ainda não exista).
+## Desenvolvimento e Testes
 
-## Recursos
+```powershell
+cargo test
+cargo build --release
+```
 
-- **Interface Glassmorphic (`ui/`)**: carregada via protocolo customizado `lanapp://` no Edge WebView2 com ponte assíncrona `window.pywebview.api` e atualizações em tempo real via `tokio::sync::broadcast`.
-- **Instância única & Bandeja do sistema (`src/main.rs`, `src/tray.rs`)**: mutex nomeado `Global\LanAPP_SingleInstance_v2` (foca a janela existente ao abrir novamente), close-to-tray e menu nativo com *Abrir LanAPP*, *Explorar Navegador*, *Pausar/Retomar Clipboard* e *Sair*.
-- **Captura de Clipboard (`src/popup.rs`)**: polling com `GetClipboardSequenceNumber` (zero alocações quando o clipboard não mudou) exibindo mini-popup `wry` transparente ou enfileirando automaticamente no modo silencioso.
-- **Navegador Integrado Explorar (`src/browser.rs`)**: WebView2 sob demanda com perfil persistente em `browser_profile/`, barra flutuante e menu de contexto para baixar MP3/MP4/Playlist e exportar cookies em formato Netscape (`cookies.txt`). A WebView é destruída ao fechar a janela para liberar 100% da RAM.
-- **Servidor Unificado Axum (`src/webhook.rs`)**: IPC local em `127.0.0.1:<porta>` (`/health`, `/enqueue`, `/popup_action`) e Webhook WhatsApp Cloud API em `0.0.0.0:<PORT>` (`GET/POST /webhook`) quando `VERIFY_TOKEN` está configurado no `.env`, com deduplicação SQLite (`processados.db`).
+## Variáveis de Ambiente (`.env`)
 
-## Otimizações de GPU e SSD
+Veja [`.env.example`](.env.example). Todas são opcionais — `AGY_BIN` é detectado automaticamente em `%LOCALAPPDATA%\agy\bin\agy.exe` e no `PATH`.
 
-- **GPU-first MP4 (`src/downloader.rs`)**: detecção em `OnceLock` de encoders de hardware (`h264_amf`, `h264_nvenc`, `h264_qsv`, `h264_mf`) com fallback para `libx264` e semáforo serializado (`ffmpeg_semaphore(1)`).
-- **SSD leve**: WebView2 configurado com `--disk-cache-size=52428800 --media-cache-size=33554432`, SQLite em modo `WAL` + `synchronous=NORMAL`, e limpeza automática de temporários na inicialização e encerramento.
+## Estrutura do Projeto
+
+- `src/main.rs` — Janela principal, event loop (`tao`/`wry`), IPC, manutenção SSD/RAM.
+- `src/browser.rs` — Navegador integrado **Explorar Pro**.
+- `src/downloader.rs` — Pipeline `yt-dlp` / `ffmpeg` GPU / `agy` CLI / diagnóstico.
+- `src/queue.rs` — Fila assíncrona, throttle, deduplicação e persistência SQLite.
+- `src/db.rs` — SQLite WAL (`processados`, `title_cache`, `fila_pendente`).
+- `src/url_utils.rs` — Extração/normalização de links e limpeza inteligente de títulos.
+- `src/config.rs` — `config.json` e `.env`.
+- `src/popup.rs` — Watcher de área de transferência e mini-popup flutuante.
+- `src/tray.rs` — Ícone e menu da bandeja com tooltip dinâmico.
+- `src/webhook.rs` — Servidor interno IPC e Webhook WhatsApp (`axum`).
+- `ui/` — Interface Glassmorphism (`index.html`, `app.js`, `styles.css`).
+- `_legacy_python/` — Arquivos da antiga versão Python arquivados para referência.
