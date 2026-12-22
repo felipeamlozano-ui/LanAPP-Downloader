@@ -95,7 +95,6 @@ const PENALIZADOS_YT: &[&str] = &[
 static FFMPEG_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static AGY_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static GPU_ENCODER_CACHE: OnceLock<String> = OnceLock::new();
-static NODE_RUNTIME_CACHE: OnceLock<bool> = OnceLock::new();
 static TITLE_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
 const MAX_STDERR_BYTES: usize = 16 * 1024;
@@ -279,15 +278,123 @@ fn configure_std_cmd_flags(cmd: &mut std::process::Command) {
     }
 }
 
+fn candidate_tool_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            dirs.push(exe_dir.join("bin"));
+            dirs.push(exe_dir.to_path_buf());
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("bin"));
+        dirs.push(cwd);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            dirs.push(dir);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(local.join("LanAPP").join("bin"));
+
+            let winget_pkgs = local.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                for entry in entries.flatten() {
+                    let pkg_dir = entry.path();
+                    if !pkg_dir.is_dir() {
+                        continue;
+                    }
+                    let pkg_name = pkg_dir
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    if pkg_name.contains("ffmpeg") || pkg_name.contains("yt-dlp") || pkg_name.contains("ytdlp") {
+                        dirs.push(pkg_dir.clone());
+                        if let Ok(subentries) = std::fs::read_dir(&pkg_dir) {
+                            for sub in subentries.flatten() {
+                                let sub_path = sub.path();
+                                if sub_path.is_dir() {
+                                    dirs.push(sub_path.join("bin"));
+                                    dirs.push(sub_path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let py_root = local.join("Programs").join("Python");
+            if let Ok(entries) = std::fs::read_dir(&py_root) {
+                for entry in entries.flatten() {
+                    let scripts = entry.path().join("Scripts");
+                    if scripts.is_dir() {
+                        dirs.push(scripts);
+                    }
+                }
+            }
+        }
+
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            dirs.push(profile.join("scoop").join("shims"));
+            dirs.push(profile.join(".local").join("bin"));
+        }
+
+        if let Some(pf) = std::env::var_os("PROGRAMFILES").map(PathBuf::from) {
+            dirs.push(pf.join("nodejs"));
+            dirs.push(pf.join("ffmpeg").join("bin"));
+        }
+
+        dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+    }
+
+    dirs
+}
+
+/// Procura um executável em `<exe_dir>/bin`, `<cwd>/bin`, `PATH` e locais padrão do Windows (WinGet, Python, Scoop, Node).
+pub fn find_tool_bin(tool: &str) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) && !tool.ends_with(".exe") {
+        format!("{tool}.exe")
+    } else {
+        tool.to_string()
+    };
+
+    for dir in candidate_tool_dirs() {
+        let candidate = dir.join(&exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if cfg!(windows) && exe_name != tool {
+            let plain = dir.join(tool);
+            if plain.is_file() {
+                return Some(plain);
+            }
+        }
+    }
+    None
+}
+
+fn tool_bin_or_name(tool: &str) -> PathBuf {
+    find_tool_bin(tool).unwrap_or_else(|| PathBuf::from(tool))
+}
+
 fn has_node_runtime() -> bool {
-    *NODE_RUNTIME_CACHE.get_or_init(|| {
-        let mut cmd = std::process::Command::new("node");
-        cmd.arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_std_cmd_flags(&mut cmd);
-        cmd.status().map(|s| s.success()).unwrap_or(false)
-    })
+    let node_bin = tool_bin_or_name("node");
+    let mut cmd = std::process::Command::new(node_bin);
+    cmd.arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_std_cmd_flags(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn append_common_ytdlp_args(
@@ -310,6 +417,13 @@ fn append_common_ytdlp_args(
         "20".to_string(),
         "--no-warnings".to_string(),
     ]);
+
+    if let Some(ffmpeg_path) = find_tool_bin("ffmpeg") {
+        if let Some(parent) = ffmpeg_path.parent() {
+            args.push("--ffmpeg-location".to_string());
+            args.push(parent.to_string_lossy().into_owned());
+        }
+    }
 
     if has_node_runtime() {
         args.push("--js-runtimes".to_string());
@@ -430,17 +544,23 @@ pub async fn check_system_health(env: &EnvConfig) -> SystemDiagnostics {
         None => (false, "Não encontrado (instale agy CLI)".to_string()),
     };
 
-    let (ytdlp_ok, ytdlp_detail) = match probe_version_line(Path::new("yt-dlp"), "--version").await {
-        Some(v) => (true, v),
-        None => (false, "Não encontrado no PATH".to_string()),
+    let (ytdlp_ok, ytdlp_detail) = match find_tool_bin("yt-dlp") {
+        Some(bin) => match probe_version_line(&bin, "--version").await {
+            Some(v) => (true, v),
+            None => (false, "Executável inválido ou inacessível".to_string()),
+        },
+        None => (false, "Não encontrado (coloque em bin\\ ou instale via winget)".to_string()),
     };
 
-    let (ffmpeg_ok, ffmpeg_detail) = match probe_version_line(Path::new("ffmpeg"), "-version").await {
-        Some(line) => {
-            let short = line.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
-            (true, short)
-        }
-        None => (false, "Não encontrado no PATH".to_string()),
+    let (ffmpeg_ok, ffmpeg_detail) = match find_tool_bin("ffmpeg") {
+        Some(bin) => match probe_version_line(&bin, "-version").await {
+            Some(line) => {
+                let short = line.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                (true, short)
+            }
+            None => (false, "Executável inválido ou inacessível".to_string()),
+        },
+        None => (false, "Não encontrado (coloque em bin\\ ou instale via winget)".to_string()),
     };
 
     let node_ok = has_node_runtime();
@@ -502,8 +622,9 @@ fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 /// com fallback para `libx264`.
 pub fn detect_gpu_encoder() -> &'static str {
     GPU_ENCODER_CACHE.get_or_init(|| {
+        let ffmpeg_bin = tool_bin_or_name("ffmpeg");
         for &enc in ENCODERS_H264_GPU {
-            let mut cmd = std::process::Command::new("ffmpeg");
+            let mut cmd = std::process::Command::new(&ffmpeg_bin);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
@@ -586,7 +707,7 @@ struct FfprobeStream {
 }
 
 async fn inspecionar_codecs(path: &Path) -> (String, String, u32) {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(tool_bin_or_name("ffprobe"));
     cmd.args([
         "-v",
         "error",
@@ -639,7 +760,7 @@ async fn run_ffmpeg_serialized(args: &[String]) -> bool {
         Ok(p) => p,
         Err(_) => return false,
     };
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(tool_bin_or_name("ffmpeg"));
     cmd.args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -723,7 +844,8 @@ async fn run_ytdlp_download(
         target.to_string(),
     ]);
 
-    let mut cmd = Command::new("yt-dlp");
+    let ytdlp_bin = tool_bin_or_name("yt-dlp");
+    let mut cmd = Command::new(&ytdlp_bin);
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -731,7 +853,9 @@ async fn run_ytdlp_download(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| DownloadError::Failed(format!("Não foi possível iniciar yt-dlp: {e}")))?;
+        .map_err(|e| DownloadError::Failed(format!(
+            "Não foi possível iniciar yt-dlp ({e}). Execute o iniciar.bat ou coloque yt-dlp.exe na pasta bin\\."
+        )))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -845,7 +969,7 @@ async fn run_ytdlp_json(
     args.extend(extra_args.iter().cloned());
     args.push(url.to_string());
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(tool_bin_or_name("yt-dlp"));
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
