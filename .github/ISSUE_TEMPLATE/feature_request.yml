@@ -1,0 +1,17 @@
+name: Sugestão de Recurso
+description: Proponha uma melhoria ou nova funcionalidade para o LanAPP Downloader
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Qual melhoria você sugere?
+      description: Descreva a funcionalidade de forma clara e objetiva.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Por que isso seria útil?
+      description: Explique o problema que essa melhoria resolveria no dia a dia.

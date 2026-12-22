@@ -1,0 +1,42 @@
+name: Bug Report
+description: Reporte um erro ou comportamento inesperado no LanAPP Downloader
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Descrição do problema
+      description: Explique de forma clara e objetiva o que aconteceu.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Passos para reproduzir
+      placeholder: |
+        1. Abrir o LanAPP Downloader
+        2. Colar o link...
+        3. Clicar em...
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Como você instalou?
+      options:
+        - Instalador (.exe)
+        - Comando PowerShell
+        - Código-fonte (cargo build)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Ambiente e Saúde do Sistema
+      description: Informe a versão do Windows e o status exibido em Ajustes → Saúde do Sistema (agy, yt-dlp, ffmpeg).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Mensagem de erro / Prints
+      description: Cole a mensagem de erro ou arraste uma captura de tela aqui.
