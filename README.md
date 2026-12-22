@@ -2,6 +2,24 @@
 
 Aplicativo desktop nativo em **Rust** (`tao` + `wry` + `tokio` + `axum` + `rusqlite`) para captura, fila resiliente e download rápido de músicas (`MP3` com tags ID3v2.3) e vídeos (`MP4` universal com aceleração por GPU).
 
+## Instalação Rápida (Windows 10/11)
+
+Não precisa instalar Rust, Python nem configurar `PATH`. Escolha uma das duas opções:
+
+### Opção 1 — Instalador `.exe` (1 clique)
+👉 **[Baixar LanAPP-Downloader-Setup.exe](https://github.com/felipeamlozano-ui/LanAPP-Downloader/releases/latest/download/LanAPP-Downloader-Setup.exe)**
+
+Depois de baixar, basta dar **dois cliques** no `.exe`. Ele já inclui o `yt-dlp`, cria atalho na Área de Trabalho e no Menu Iniciar, e verifica/instala o `ffmpeg` automaticamente.
+
+### Opção 2 — Comando no PowerShell
+Abra o **PowerShell** e cole:
+
+```powershell
+irm https://raw.githubusercontent.com/felipeamlozano-ui/LanAPP-Downloader/main/installer/install.ps1 | iex
+```
+
+---
+
 ## Principais Recursos
 
 ### 1. Identificação Musical via Antigravity CLI (`agy`)
