@@ -36,6 +36,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "installffmpeg"; Description: "Verificar e instalar FFmpeg automaticamente via winget (recomendado para MP3/MP4)"; GroupDescription: "Dependências:"
+Name: "installagy"; Description: "Instalar Antigravity CLI (agy) e solicitar login (identificação inteligente de músicas)"; GroupDescription: "Dependências:"
 
 [Files]
 Source: "..\target\release\webhook_musicas.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -44,6 +45,7 @@ Source: "..\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\.env.example"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\.env.example"; DestDir: "{app}"; DestName: ".env"; Flags: onlyifdoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "setup-agy.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#YtDlpPath}"; DestDir: "{app}\bin"; DestName: "yt-dlp.exe"; Flags: ignoreversion
 
 [Icons]
@@ -53,4 +55,5 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {{ if (Get-Command winget -ErrorAction SilentlyContinue) {{ winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements }} }}"""; StatusMsg: "Verificando/instalando FFmpeg via winget..."; Tasks: installffmpeg; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\setup-agy.ps1"""; StatusMsg: "Configurando Antigravity CLI (agy) e login..."; Tasks: installagy; Flags: waituntilterminated skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

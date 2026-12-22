@@ -9,7 +9,7 @@ Não precisa instalar Rust, Python nem configurar `PATH`. Escolha uma das duas o
 ### Opção 1 — Instalador `.exe` (1 clique)
 👉 **[Baixar LanAPP-Downloader-Setup.exe](https://github.com/felipeamlozano-ui/LanAPP-Downloader/releases/latest/download/LanAPP-Downloader-Setup.exe)**
 
-Depois de baixar, basta dar **dois cliques** no `.exe`. Ele já inclui o `yt-dlp`, cria atalho na Área de Trabalho e no Menu Iniciar, e verifica/instala o `ffmpeg` automaticamente.
+Depois de baixar, basta dar **dois cliques** no `.exe`. Ele já inclui o `yt-dlp`, cria atalho na Área de Trabalho e no Menu Iniciar, verifica/instala o `ffmpeg` automaticamente e oferece a instalação do **Antigravity CLI (`agy`)** com prompt de login.
 
 ### Opção 2 — Comando no PowerShell
 Abra o **PowerShell** e cole:
