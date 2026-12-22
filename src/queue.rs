@@ -181,7 +181,6 @@ pub struct DownloadQueue {
     events_tx: broadcast::Sender<QueueEvent>,
     base_dir: PathBuf,
     env: EnvConfig,
-    cookies: CookieSource,
     http_client: reqwest::Client,
     db: Option<Database>,
 }
@@ -204,7 +203,6 @@ impl DownloadQueue {
         db: Option<Database>,
     ) -> Arc<Self> {
         let max_c = max_concurrent_downloads.clamp(1, 3);
-        let cookies = CookieSource::detect(&base_dir, &env);
         let (events_tx, _) = broadcast::channel(256);
 
         let queue = Arc::new(Self {
@@ -226,7 +224,6 @@ impl DownloadQueue {
             events_tx,
             base_dir,
             env,
-            cookies,
             http_client: reqwest::Client::new(),
             db,
         });
@@ -484,7 +481,8 @@ impl DownloadQueue {
         origem: &str,
         limite: Option<usize>,
     ) -> anyhow::Result<(String, Vec<DownloadItemSnapshot>)> {
-        let (titulo, urls) = downloader::expandir_playlist(url, limite, &self.cookies).await?;
+        let cookies = CookieSource::detect(&self.base_dir, &self.env);
+        let (titulo, urls) = downloader::expandir_playlist(url, limite, &cookies).await?;
         let destino = pasta_base.join(&titulo);
         tokio::fs::create_dir_all(&destino).await?;
         let destino_str = destino.to_string_lossy().into_owned();
@@ -883,6 +881,7 @@ impl DownloadQueue {
             }
         });
 
+        let cookies = CookieSource::detect(&self.base_dir, &self.env);
         let outcome = downloader::processar_link(
             &url,
             &PathBuf::from(&pasta),
@@ -890,7 +889,7 @@ impl DownloadQueue {
             &formato,
             fallback_direct_audio,
             &self.base_dir,
-            &self.cookies,
+            &cookies,
             &self.http_client,
             &self.env,
             &dl_opts,

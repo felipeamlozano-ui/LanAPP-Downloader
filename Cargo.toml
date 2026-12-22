@@ -1,6 +1,6 @@
 [package]
 name = "webhook_musicas"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "LanAPP - Captura, fila e download de músicas e vídeos (MP3/MP4)"
 

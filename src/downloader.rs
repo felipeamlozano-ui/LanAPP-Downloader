@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,11 +94,42 @@ const PENALIZADOS_YT: &[&str] = &[
 
 static FFMPEG_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static AGY_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static YTDLP_UPDATE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static YTDLP_LAST_UPDATE_TRY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static GPU_ENCODER_CACHE: OnceLock<String> = OnceLock::new();
 static TITLE_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CACHE_ENTRIES: usize = 256;
+const YTDLP_UPDATE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+const EXTRACTION_RETRY_FLAGS: &[&str] = &[
+    "format",
+    "no video",
+    "there is no video",
+    "no formats",
+    "requested format is not available",
+    "sabr",
+    "n challenge",
+    "signature",
+    "unable to extract",
+    "missing a url",
+    "player",
+    "ejs",
+    "http error 403",
+    "http error 404",
+    "http error 500",
+    "http error 503",
+    "empty media response",
+];
+
+fn ytdlp_update_semaphore() -> &'static Arc<Semaphore> {
+    YTDLP_UPDATE_SEM.get_or_init(|| Arc::new(Semaphore::new(1)))
+}
+
+fn ytdlp_last_update_try() -> &'static Mutex<Option<Instant>> {
+    YTDLP_LAST_UPDATE_TRY.get_or_init(|| Mutex::new(None))
+}
 
 fn ffmpeg_semaphore() -> &'static Arc<Semaphore> {
     FFMPEG_SEM.get_or_init(|| Arc::new(Semaphore::new(1)))
@@ -187,32 +218,76 @@ impl CookieSource {
 pub struct YtdlpAttempt {
     pub use_cookies: bool,
     pub player_client: Option<&'static str>,
+    pub format_override: Option<&'static str>,
 }
 
 pub fn montar_tentativas_ytdlp(eh_yt: bool, has_cookies: bool) -> Vec<YtdlpAttempt> {
     let mut attempts = vec![YtdlpAttempt {
         use_cookies: false,
         player_client: None,
+        format_override: None,
     }];
     if has_cookies {
         attempts.push(YtdlpAttempt {
             use_cookies: true,
             player_client: None,
+            format_override: None,
         });
     }
     if eh_yt {
         attempts.push(YtdlpAttempt {
             use_cookies: has_cookies,
-            player_client: Some("mweb,tv_simply"),
+            player_client: Some("tv,web_safari,web"),
+            format_override: None,
+        });
+        attempts.push(YtdlpAttempt {
+            use_cookies: has_cookies,
+            player_client: Some("web_safari"),
+            format_override: None,
         });
         if has_cookies {
             attempts.push(YtdlpAttempt {
                 use_cookies: false,
-                player_client: Some("mweb,tv_simply"),
+                player_client: Some("tv,web_safari,web"),
+                format_override: None,
             });
         }
+        attempts.push(YtdlpAttempt {
+            use_cookies: has_cookies,
+            player_client: Some("web_embedded"),
+            format_override: None,
+        });
+        attempts.push(YtdlpAttempt {
+            use_cookies: has_cookies,
+            player_client: None,
+            format_override: Some("best"),
+        });
+    } else if has_cookies {
+        attempts.push(YtdlpAttempt {
+            use_cookies: has_cookies,
+            player_client: None,
+            format_override: Some("best"),
+        });
     }
     attempts
+}
+
+pub fn precisa_retry_extracao(msg: &str) -> bool {
+    if precisa_retry_auth(msg) {
+        return true;
+    }
+    let low = msg.to_ascii_lowercase();
+    EXTRACTION_RETRY_FLAGS.iter().any(|f| low.contains(f))
+}
+
+pub fn erro_elegivel_update_ytdlp(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("private") || low.contains("members-only") || low.contains("429") || low.contains("rate-limit") {
+        return false;
+    }
+    EXTRACTION_RETRY_FLAGS.iter().any(|f| low.contains(f))
+        || low.contains("sign in")
+        || low.contains("confirm you're not a bot")
 }
 
 pub fn precisa_retry_auth(msg: &str) -> bool {
@@ -244,6 +319,9 @@ pub fn traduzir_erro(raw: &str) -> String {
     }
     if msg.contains("403") || msg.contains("401") {
         return "Acesso bloqueado pelo servidor (403/401) — tente via navegador Explorar".to_string();
+    }
+    if msg.contains("requested format is not available") || msg.contains("no formats") {
+        return "Formato indisponível no YouTube — atualize o yt-dlp ou renove os cookies na aba Explorar".to_string();
     }
     if msg.contains("unsupported url") {
         return "URL não suportada pelo extrator".to_string();
@@ -427,7 +505,11 @@ fn append_common_ytdlp_args(
 
     if has_node_runtime() {
         args.push("--js-runtimes".to_string());
-        args.push("node".to_string());
+        if let Some(node_path) = find_tool_bin("node") {
+            args.push(format!("node:{}", node_path.to_string_lossy()));
+        } else {
+            args.push("node".to_string());
+        }
         args.push("--remote-components".to_string());
         args.push("ejs:github".to_string());
     }
@@ -831,9 +913,28 @@ async fn run_ytdlp_download(
         return Err(DownloadError::Cancelled);
     }
 
+    let mut extra_args_buf = Vec::new();
+    let effective_args: &[String] = if let Some(fmt_override) = attempt.format_override {
+        extra_args_buf.reserve(extra_args.len());
+        let mut i = 0;
+        while i < extra_args.len() {
+            if extra_args[i] == "-f" && i + 1 < extra_args.len() {
+                extra_args_buf.push("-f".to_string());
+                extra_args_buf.push(fmt_override.to_string());
+                i += 2;
+                continue;
+            }
+            extra_args_buf.push(extra_args[i].clone());
+            i += 1;
+        }
+        &extra_args_buf
+    } else {
+        extra_args
+    };
+
     let mut args = Vec::new();
     append_common_ytdlp_args(&mut args, cookies, attempt.use_cookies, attempt.player_client);
-    args.extend(extra_args.iter().cloned());
+    args.extend(effective_args.iter().cloned());
     args.extend([
         "--newline".to_string(),
         "--progress".to_string(),
@@ -1021,6 +1122,199 @@ fn find_downloaded_file(dir: &Path, prefix: &str) -> Option<PathBuf> {
     None
 }
 
+async fn maybe_auto_update_ytdlp(on_progress: Option<&ProgressFn>) -> bool {
+    {
+        let last = ytdlp_last_update_try().lock().await;
+        if let Some(ts) = *last {
+            if ts.elapsed() < YTDLP_UPDATE_COOLDOWN {
+                return false;
+            }
+        }
+    }
+
+    let Ok(_permit) = ytdlp_update_semaphore().try_acquire() else {
+        return false;
+    };
+
+    {
+        let mut last = ytdlp_last_update_try().lock().await;
+        if let Some(ts) = *last {
+            if ts.elapsed() < YTDLP_UPDATE_COOLDOWN {
+                return false;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+
+    if let Some(cb) = on_progress {
+        cb(0.08, "Atualizando yt-dlp automaticamente...".to_string());
+    }
+
+    match update_ytdlp().await {
+        Ok(msg) => {
+            info!("Auto-update yt-dlp: {msg}");
+            let low = msg.to_ascii_lowercase();
+            !low.contains("up to date") && !low.contains("up-to-date") && !low.contains("already satisfied")
+        }
+        Err(err) => {
+            warn!("Auto-update yt-dlp falhou: {err}");
+            false
+        }
+    }
+}
+
+/// Tenta atualizar o `yt-dlp` via `-U` e, se instalado via `pip`, faz fallback para `python -m pip install -U yt-dlp`.
+pub async fn update_ytdlp() -> Result<String, String> {
+    let ytdlp_bin = tool_bin_or_name("yt-dlp");
+
+    let mut cmd = Command::new(&ytdlp_bin);
+    cmd.arg("-U").stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_cmd_flags(&mut cmd);
+
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let combined = format!("{stdout}\n{stderr}");
+        let low = combined.to_ascii_lowercase();
+        let installed_via_pip = low.contains("installed yt-dlp with pip")
+            || low.contains("use that to update")
+            || low.contains("cannot update");
+
+        if out.status.success() && !installed_via_pip {
+            return Ok(if stdout.is_empty() { "yt-dlp atualizado".to_string() } else { stdout });
+        }
+    }
+
+    // Fallback: se yt-dlp está dentro de ...\Scripts\yt-dlp.exe, usa o python.exe irmão
+    let py_candidate = ytdlp_bin
+        .parent()
+        .and_then(|scripts| scripts.parent())
+        .map(|py_root| py_root.join("python.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| tool_bin_or_name("python"));
+
+    let mut pip_cmd = Command::new(&py_candidate);
+    pip_cmd
+        .args(["-m", "pip", "install", "--upgrade", "--quiet", "yt-dlp"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_cmd_flags(&mut pip_cmd);
+
+    let out = tokio::time::timeout(Duration::from_secs(90), pip_cmd.output())
+        .await
+        .map_err(|_| "Tempo esgotado ao atualizar yt-dlp".to_string())?
+        .map_err(|e| format!("Falha ao executar pip: {e}"))?;
+
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if stdout.is_empty() { "yt-dlp atualizado via pip".to_string() } else { stdout })
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() { "Não foi possível atualizar o yt-dlp".to_string() } else { stderr })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_with_fallbacks(
+    target: &str,
+    tmp_dir: &Path,
+    tmp_prefix: &str,
+    extra_args: &[String],
+    cookies: &CookieSource,
+    eh_yt: bool,
+    label: &str,
+    base_pct: f32,
+    span_pct: f32,
+    on_progress: Option<&ProgressFn>,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, DownloadError> {
+    let attempts = montar_tentativas_ytdlp(eh_yt, cookies.is_available());
+    let total = attempts.len();
+    let mut last_err_msg = String::new();
+
+    for (idx, attempt) in attempts.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        clean_tmp_prefix(tmp_dir, tmp_prefix);
+        if idx > 0 {
+            if let Some(cb) = on_progress {
+                let cli = attempt.player_client.unwrap_or("padrão");
+                cb(
+                    base_pct,
+                    format!("Tentando método alternativo ({}/{total}, {cli})...", idx + 1),
+                );
+            }
+        }
+        match run_ytdlp_download(
+            target,
+            extra_args,
+            cookies,
+            attempt,
+            base_pct,
+            span_pct,
+            on_progress,
+            cancel,
+        )
+        .await
+        {
+            Ok(title) => return Ok(title),
+            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(DownloadError::Failed(err_msg)) => {
+                let can_retry = idx + 1 < total && precisa_retry_extracao(&err_msg);
+                last_err_msg = err_msg;
+                if can_retry {
+                    info!(
+                        "Tentativa {label} {}/{total} falhou; tentando estratégia alternativa...",
+                        idx + 1
+                    );
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    // Se todas as estratégias falharam por erro de extração/formato, tenta atualizar o yt-dlp e repetir uma vez
+    if !cancel.load(Ordering::Relaxed)
+        && erro_elegivel_update_ytdlp(&last_err_msg)
+        && maybe_auto_update_ytdlp(on_progress).await
+    {
+        info!("yt-dlp atualizado; repetindo estratégias principais para {label}...");
+        let retry_attempts: Vec<YtdlpAttempt> = attempts.into_iter().take(3).collect();
+        for (idx, attempt) in retry_attempts.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DownloadError::Cancelled);
+            }
+            clean_tmp_prefix(tmp_dir, tmp_prefix);
+            match run_ytdlp_download(
+                target,
+                extra_args,
+                cookies,
+                attempt,
+                base_pct,
+                span_pct,
+                on_progress,
+                cancel,
+            )
+            .await
+            {
+                Ok(title) => return Ok(title),
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Err(DownloadError::Failed(err_msg)) => {
+                    last_err_msg = err_msg;
+                    if idx + 1 < retry_attempts.len() && precisa_retry_extracao(&last_err_msg) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(DownloadError::Failed(last_err_msg))
+}
+
 pub async fn baixar_mp3(
     alvo: &str,
     pasta: &Path,
@@ -1040,7 +1334,6 @@ pub async fn baixar_mp3(
     let _guard = TempDirGuard(tmp_dir.clone());
 
     let eh_yt = alvo.starts_with("ytsearch") || url_utils::eh_youtube(alvo);
-    let attempts = montar_tentativas_ytdlp(eh_yt, cookies.is_available());
     let outtmpl = tmp_dir.join("dl.%(ext)s").to_string_lossy().into_owned();
 
     let extra_args = vec![
@@ -1052,48 +1345,21 @@ pub async fn baixar_mp3(
         "--quiet".to_string(),
     ];
 
-    let mut title_from_dl: Option<String> = None;
-    let mut last_err: Option<DownloadError> = None;
+    let title_from_dl = run_ytdlp_with_fallbacks(
+        alvo,
+        &tmp_dir,
+        "dl.",
+        &extra_args,
+        cookies,
+        eh_yt,
+        "MP3",
+        0.05,
+        0.75,
+        on_progress,
+        cancel,
+    )
+    .await?;
 
-    for (idx, attempt) in attempts.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DownloadError::Cancelled);
-        }
-        clean_tmp_prefix(&tmp_dir, "dl.");
-        match run_ytdlp_download(
-            alvo,
-            &extra_args,
-            cookies,
-            attempt,
-            0.05,
-            0.75,
-            on_progress,
-            cancel,
-        )
-        .await
-        {
-            Ok(title) => {
-                title_from_dl = title;
-                last_err = None;
-                break;
-            }
-            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(DownloadError::Failed(err_msg)) => {
-                let can_retry = idx + 1 < attempts.len()
-                    && (precisa_retry_auth(&err_msg) || err_msg.to_ascii_lowercase().contains("format"));
-                last_err = Some(DownloadError::Failed(err_msg.clone()));
-                if can_retry {
-                    info!("Tentativa {} falhou; tentando estratégia alternativa...", idx + 1);
-                    continue;
-                }
-                return Err(DownloadError::Failed(err_msg));
-            }
-        }
-    }
-
-    if let Some(err) = last_err {
-        return Err(err);
-    }
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadError::Cancelled);
     }
@@ -1174,7 +1440,6 @@ pub async fn baixar_mp4_universal(
     let _guard = TempDirGuard(tmp_dir.clone());
 
     let eh_yt = url_utils::eh_youtube(url);
-    let attempts = montar_tentativas_ytdlp(eh_yt, cookies.is_available());
     let outtmpl = tmp_dir.join("raw.%(ext)s").to_string_lossy().into_owned();
 
     let mh = if max_height == 1080 { 1080 } else { 720 };
@@ -1198,48 +1463,21 @@ pub async fn baixar_mp4_universal(
         "mp4".to_string(),
     ];
 
-    let mut title_from_dl: Option<String> = None;
-    let mut last_err: Option<DownloadError> = None;
+    let title_from_dl = run_ytdlp_with_fallbacks(
+        url,
+        &tmp_dir,
+        "raw.",
+        &extra_args,
+        cookies,
+        eh_yt,
+        "MP4",
+        0.05,
+        0.70,
+        on_progress,
+        cancel,
+    )
+    .await?;
 
-    for (idx, attempt) in attempts.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DownloadError::Cancelled);
-        }
-        clean_tmp_prefix(&tmp_dir, "raw.");
-        match run_ytdlp_download(
-            url,
-            &extra_args,
-            cookies,
-            attempt,
-            0.05,
-            0.70,
-            on_progress,
-            cancel,
-        )
-        .await
-        {
-            Ok(title) => {
-                title_from_dl = title;
-                last_err = None;
-                break;
-            }
-            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(DownloadError::Failed(err_msg)) => {
-                let can_retry = idx + 1 < attempts.len()
-                    && (precisa_retry_auth(&err_msg) || err_msg.to_ascii_lowercase().contains("format"));
-                last_err = Some(DownloadError::Failed(err_msg.clone()));
-                if can_retry {
-                    info!("Tentativa MP4 {} falhou; tentando estratégia alternativa...", idx + 1);
-                    continue;
-                }
-                return Err(DownloadError::Failed(err_msg));
-            }
-        }
-    }
-
-    if let Some(err) = last_err {
-        return Err(err);
-    }
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadError::Cancelled);
     }
@@ -2180,24 +2418,28 @@ mod tests {
     #[test]
     fn test_montar_tentativas_ytdlp() {
         let yt_no_cookies = montar_tentativas_ytdlp(true, false);
+        assert!(yt_no_cookies.len() >= 5);
         assert_eq!(
-            yt_no_cookies,
-            vec![
-                YtdlpAttempt { use_cookies: false, player_client: None },
-                YtdlpAttempt { use_cookies: false, player_client: Some("mweb,tv_simply") },
-            ]
+            yt_no_cookies[0],
+            YtdlpAttempt { use_cookies: false, player_client: None, format_override: None }
         );
+        assert!(yt_no_cookies.iter().any(|a| a.player_client == Some("tv,web_safari,web")));
+        assert!(yt_no_cookies.iter().any(|a| a.player_client == Some("web_safari")));
+        assert!(yt_no_cookies.iter().any(|a| a.format_override == Some("best")));
 
         let yt_with_cookies = montar_tentativas_ytdlp(true, true);
-        assert_eq!(yt_with_cookies.len(), 4);
+        assert!(yt_with_cookies.len() >= 7);
         assert!(!yt_with_cookies[0].use_cookies);
         assert!(yt_with_cookies[1].use_cookies);
-        assert_eq!(yt_with_cookies[2].player_client, Some("mweb,tv_simply"));
+        assert_eq!(yt_with_cookies[2].player_client, Some("tv,web_safari,web"));
         assert!(yt_with_cookies[2].use_cookies);
-        assert!(!yt_with_cookies[3].use_cookies);
+        assert!(yt_with_cookies.iter().any(|a| !a.use_cookies && a.player_client == Some("tv,web_safari,web")));
+        assert!(yt_with_cookies.iter().any(|a| a.format_override == Some("best")));
 
         let ig_no_cookies = montar_tentativas_ytdlp(false, false);
         assert_eq!(ig_no_cookies.len(), 1);
+        let ig_with_cookies = montar_tentativas_ytdlp(false, true);
+        assert_eq!(ig_with_cookies.len(), 3);
     }
 
     #[test]
@@ -2241,6 +2483,12 @@ mod tests {
 
         assert!(traduzir_erro("HTTP Error 429: Too Many Requests").contains("429"));
         assert!(traduzir_erro("Sign in to confirm you're not a bot").contains("login"));
+        assert!(traduzir_erro("ERROR: [youtube] 6v8iaDNgP6E: Requested format is not available").contains("Formato indisponível"));
+        assert!(precisa_retry_extracao("Requested format is not available"));
+        assert!(precisa_retry_extracao("SABR-only streaming experiment"));
+        assert!(erro_elegivel_update_ytdlp("Requested format is not available"));
+        assert!(!erro_elegivel_update_ytdlp("Video is private"));
+        assert!(!erro_elegivel_update_ytdlp("HTTP Error 429: Too Many Requests"));
     }
 
     #[test]
