@@ -449,6 +449,7 @@ impl BrowserManager {
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
 
+        // Degradação graciosa: se WebView2 / WebKitGTK / WKWebView falhar ou retornar vazio, não interrompe
         let Ok(cookies) = wv.cookies() else {
             return (Vec::new(), current_host);
         };
@@ -758,12 +759,23 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
         <span>SoundCloud</span>
       </a>
     </div>
-    <p class="hint">
+    <p class="hint" id="shortcutHint">
       Atalhos: <b>Ctrl+L</b> endereço · <b>Ctrl+T</b> nova aba · <b>Ctrl+W</b> fechar aba · <b>Ctrl+Tab</b> alternar aba<br>
       <b>Ctrl+Shift+M</b> baixar MP3 · <b>Ctrl+Shift+V</b> baixar MP4 · <b>Alt+←/→</b> voltar/avançar
     </p>
   </div>
   <script>
+    (function() {
+      const isMac = /mac/i.test(navigator.platform || navigator.userAgent || '');
+      if (isMac) {
+        const hint = document.getElementById('shortcutHint');
+        if (hint) {
+          hint.innerHTML =
+            'Atalhos: <b>⌘+L</b> endereço · <b>⌘+T</b> nova aba · <b>⌘+W</b> fechar aba · <b>⌘+Tab</b> alternar aba<br>' +
+            '<b>⌘+Shift+M</b> baixar MP3 · <b>⌘+Shift+V</b> baixar MP4 · <b>⌥+←/→</b> voltar/avançar';
+        }
+      }
+    })();
     let mode = 'yt';
     function setMode(m) {
       mode = m;
@@ -842,29 +854,30 @@ const EXPLORE_INIT_JS: &str = r##"
   // Atalhos globais registrados FORA de injectOverlay() para funcionar também na start page interna
   window.addEventListener('keydown', (e) => {
     const k = (e.key || '').toLowerCase();
-    if (e.ctrlKey && !e.altKey && !e.shiftKey && k === 'l') {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && !e.shiftKey && k === 'l') {
       e.preventDefault();
       postRaw({ action: 'focus_omnibox' });
-    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === 't') {
+    } else if (mod && !e.altKey && !e.shiftKey && k === 't') {
       e.preventDefault();
       postRaw({ action: 'new_tab' });
-    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === 'w') {
+    } else if (mod && !e.altKey && !e.shiftKey && k === 'w') {
       e.preventDefault();
       postRaw({ action: 'close_tab' });
-    } else if (e.ctrlKey && !e.altKey && e.key === 'Tab') {
+    } else if (mod && !e.altKey && e.key === 'Tab') {
       e.preventDefault();
       postRaw({ action: e.shiftKey ? 'prev_tab' : 'next_tab' });
-    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === 'm') {
+    } else if (mod && e.shiftKey && !e.altKey && k === 'm') {
       e.preventDefault();
       postRaw({ action: 'shortcut_download', formato: 'MP3' });
-    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === 'v') {
+    } else if (mod && e.shiftKey && !e.altKey && k === 'v') {
       if (isEditable(document.activeElement)) return;
       e.preventDefault();
       postRaw({ action: 'shortcut_download', formato: 'MP4' });
-    } else if (e.altKey && !e.ctrlKey && e.key === 'ArrowLeft') {
+    } else if (e.altKey && !mod && e.key === 'ArrowLeft') {
       e.preventDefault();
       history.back();
-    } else if (e.altKey && !e.ctrlKey && e.key === 'ArrowRight') {
+    } else if (e.altKey && !mod && e.key === 'ArrowRight') {
       e.preventDefault();
       history.forward();
     }

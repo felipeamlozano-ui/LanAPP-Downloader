@@ -810,3 +810,237 @@ html[data-theme="dark"] body {
 }
 .diag-badge.ok { background: rgba(16, 185, 129, 0.16); color: #059669; }
 .diag-badge.err { background: rgba(239, 68, 68, 0.16); color: #dc2626; }
+
+/* Language Selector */
+.lang-select {
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--glass-strong);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.lang-select:hover { background: var(--glass-input); }
+.lang-select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+
+/* Responsive Mobile / Tablet Layout */
+@media (max-width: 768px) {
+  html, body {
+    overflow: auto;
+  }
+
+  .app-shell {
+    height: auto;
+    min-height: 100dvh;
+    padding:
+      calc(10px + env(safe-area-inset-top))
+      12px
+      calc(82px + env(safe-area-inset-bottom));
+    gap: 12px;
+  }
+
+  .topbar {
+    border-radius: 16px;
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .brand-sub {
+    display: none;
+  }
+
+  .top-actions {
+    gap: 6px;
+  }
+
+  .top-actions .pill-btn span {
+    display: none;
+  }
+
+  .top-actions .pill-btn,
+  .icon-btn,
+  .lang-select {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+  }
+
+  /* Fixed Bottom Glass Navigation Bar */
+  #mainNav.seg-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 90;
+    border-radius: 20px 20px 0 0;
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+    background: var(--glass-strong);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: none;
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -6px 24px rgba(15, 23, 42, 0.12);
+    gap: 6px;
+  }
+
+  html[data-theme="dark"] #mainNav.seg-nav {
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
+  }
+
+  #mainNav .seg-indicator {
+    display: none;
+  }
+
+  #mainNav .seg-tab {
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-height: 48px;
+    padding: 6px 4px;
+    font-size: 11px;
+    border-radius: 12px;
+  }
+
+  #mainNav .seg-tab.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  #mainNav .badge-count {
+    position: absolute;
+    top: 4px;
+    right: calc(50% - 22px);
+    min-width: 16px;
+    height: 16px;
+    font-size: 10px;
+  }
+
+  .glass-card {
+    border-radius: 18px;
+    padding: 14px;
+    gap: 12px;
+    height: auto;
+    min-height: calc(100dvh - 170px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+
+  /* Touch-friendly controls */
+  .pill-btn,
+  .primary-btn,
+  .glass-input,
+  .seg-opt,
+  .pl-toggle,
+  .exp-icon-btn,
+  .exp-pill-btn,
+  .explore-omnibox,
+  .explore-dest {
+    min-height: 44px;
+  }
+
+  .mini-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  /* Stacked single-column form rows & cards */
+  .form-row,
+  .url-options-row,
+  .playlist-bar,
+  .action-bar,
+  .dl-header,
+  .dl-header-actions,
+  .cfg-group.row-between,
+  .folder-picker,
+  .diag-card .row-between,
+  .diag-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .status-pill {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .seg-control {
+    width: 100%;
+  }
+
+  .seg-control .seg-opt {
+    flex: 1;
+    padding: 0 8px;
+  }
+
+  .left-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .primary-btn {
+    width: 100%;
+  }
+
+  .glass-textarea {
+    min-height: 160px;
+  }
+
+  .dl-filters {
+    align-self: stretch;
+    overflow-x: auto;
+  }
+
+  .dl-item-top {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .dl-right {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  /* Explore toolbar wrap */
+  .explore-toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .explore-omnibox {
+    order: 2;
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .exp-nav-btns {
+    order: 1;
+  }
+
+  .explore-dest {
+    order: 3;
+    max-width: none;
+    flex: 1;
+  }
+
+  .exp-dl-btns {
+    order: 4;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .exp-dl-btns .exp-pill-btn {
+    flex: 1;
+  }
+
+  .toast {
+    top: calc(12px + env(safe-area-inset-top));
+    max-width: calc(100vw - 24px);
+    text-align: center;
+  }
+}

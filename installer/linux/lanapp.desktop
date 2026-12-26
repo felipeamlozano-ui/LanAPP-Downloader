@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LanAPP Downloader
+GenericName=Media Downloader
+Comment=Captura, fila e download de músicas e vídeos (MP3/MP4)
+Exec=webhook_musicas
+Icon=lanapp
+Terminal=false
+Categories=AudioVideo;Audio;Network;
+StartupWMClass=webhook_musicas
+Keywords=music;video;download;mp3;mp4;youtube;lanapp;

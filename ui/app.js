@@ -1,5 +1,22 @@
 (() => {
   const MAX_RENDERED_ITEMS = 120;
+  const i18n = window.LanI18n || {
+    t: (k) => k,
+    apply: () => {},
+    setLang: (l) => l,
+    getLang: () => "pt-BR",
+    isMac: (() => {
+      const p = (navigator.platform || "").toLowerCase();
+      const ua = (navigator.userAgent || "").toLowerCase();
+      return p.includes("mac") || ua.includes("macintosh") || ua.includes("mac os x");
+    })(),
+    modKey: (() => {
+      const p = (navigator.platform || "").toLowerCase();
+      const ua = (navigator.userAgent || "").toLowerCase();
+      return p.includes("mac") || ua.includes("macintosh") || ua.includes("mac os x") ? "⌘" : "Ctrl";
+    })(),
+  };
+  const IS_MAC = Boolean(i18n.isMac);
 
   const state = {
     tab: "url",
@@ -121,7 +138,7 @@
       closeBtn.type = "button";
       closeBtn.className = "exp-tab-close";
       closeBtn.textContent = "×";
-      closeBtn.title = "Fechar aba (Ctrl+W)";
+      closeBtn.title = i18n.t("exp.close_tab");
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (window.pywebview && window.pywebview.api) {
@@ -230,11 +247,14 @@
     state.cfg = cfg;
     const pastaNome = (cfg.quick_download_dir || "downloads_rapidos").split(/[\\/]/).pop();
     if (cfg.clipboard_mode === "popup") {
-      els.clipStatusText.textContent = `Captura Ctrl+C ativa (Mini-Popup) -> ${pastaNome}`;
+      els.clipStatusText.textContent = i18n.t("url.clip_popup", { dir: pastaNome });
     } else if (cfg.clipboard_mode === "silent") {
-      els.clipStatusText.textContent = `Captura Ctrl+C ativa (Silencioso ${cfg.default_quick_format}) -> ${pastaNome}`;
+      els.clipStatusText.textContent = i18n.t("url.clip_silent", {
+        fmt: cfg.default_quick_format,
+        dir: pastaNome,
+      });
     } else {
-      els.clipStatusText.textContent = "Captura Ctrl+C desligada (ative em Ajustes)";
+      els.clipStatusText.textContent = i18n.t("url.clip_off");
     }
 
     document.querySelectorAll("#cfgClipMode .seg-opt").forEach((b) => {
@@ -281,7 +301,9 @@
 
   function applyQueueState(paused) {
     state.queuePaused = Boolean(paused);
-    els.btnToggleQueue.textContent = state.queuePaused ? "Retomar Fila" : "Pausar Fila";
+    els.btnToggleQueue.textContent = state.queuePaused
+      ? i18n.t("dl.resume_queue")
+      : i18n.t("dl.pause_queue");
     els.btnToggleQueue.classList.toggle("accent-soft", state.queuePaused);
     renderHeaderCount();
   }
@@ -636,29 +658,31 @@
     const activeEl = document.activeElement;
     const inEditable = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable);
 
-    if (e.ctrlKey && !e.altKey && !e.shiftKey && k === "l") {
+    const modPressed = IS_MAC ? e.metaKey : e.ctrlKey;
+
+    if (modPressed && !e.altKey && !e.shiftKey && k === "l") {
       e.preventDefault();
       focusOmnibox();
-    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === "t") {
+    } else if (modPressed && !e.altKey && !e.shiftKey && k === "t") {
       e.preventDefault();
       api.browser_tab_new();
-    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === "w") {
+    } else if (modPressed && !e.altKey && !e.shiftKey && k === "w") {
       e.preventDefault();
       if (activeExploreTabId != null) api.browser_tab_close(activeExploreTabId);
-    } else if (e.ctrlKey && !e.altKey && e.key === "Tab") {
+    } else if (modPressed && !e.altKey && e.key === "Tab") {
       e.preventDefault();
       api.browser_tab_cycle(e.shiftKey ? -1 : 1);
-    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === "m") {
+    } else if (modPressed && e.shiftKey && !e.altKey && k === "m") {
       e.preventDefault();
       triggerBrowserDownload("MP3", false);
-    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === "v") {
+    } else if (modPressed && e.shiftKey && !e.altKey && k === "v") {
       if (inEditable) return;
       e.preventDefault();
       triggerBrowserDownload("MP4", false);
-    } else if (e.altKey && !e.ctrlKey && e.key === "ArrowLeft") {
+    } else if (e.altKey && !modPressed && e.key === "ArrowLeft") {
       e.preventDefault();
       api.browser_back();
-    } else if (e.altKey && !e.ctrlKey && e.key === "ArrowRight") {
+    } else if (e.altKey && !modPressed && e.key === "ArrowRight") {
       e.preventDefault();
       api.browser_forward();
     }
@@ -872,6 +896,38 @@
       renderHeaderCount();
     }
     refreshClientsList();
+  }
+
+  // Apply i18n + OS-aware shortcuts on initial load
+  i18n.apply();
+
+  const langSelect = document.getElementById("langSelect");
+  if (langSelect) {
+    langSelect.addEventListener("change", () => {
+      i18n.setLang(langSelect.value);
+    });
+  }
+  document.querySelectorAll("#cfgLang .seg-opt").forEach((b) => {
+    b.addEventListener("click", () => {
+      i18n.setLang(b.dataset.lang);
+    });
+  });
+
+  window.addEventListener("lanapp:langchange", () => {
+    if (state.cfg) applyConfigToUI(state.cfg);
+    applyQueueState(state.queuePaused);
+    renderHeaderCount();
+    moveNavIndicator(document.querySelector(".seg-tab.active"));
+  });
+
+  // Register Service Worker only on http/https (skip wry:/file: desktop WebView)
+  if (
+    "serviceWorker" in navigator &&
+    (window.location.protocol === "http:" || window.location.protocol === "https:")
+  ) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("sw.js").catch(() => undefined);
+    });
   }
 
   window.addEventListener("pywebviewready", init);
