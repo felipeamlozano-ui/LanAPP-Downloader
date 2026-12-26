@@ -20,7 +20,7 @@ impl TrayController {
     where
         F: Fn(TrayCommand) + Send + Sync + 'static,
     {
-        let icon = load_tray_icon();
+        let icon = load_tray_icon()?;
 
         let open_item = MenuItem::new("Abrir LanAPP", true, None);
         let browser_item = MenuItem::new("Explorar Navegador", true, None);
@@ -113,13 +113,13 @@ fn clipboard_label(mode: &str) -> &'static str {
     }
 }
 
-fn load_tray_icon() -> Icon {
+fn load_tray_icon() -> Result<Icon> {
     const ICO_BYTES: &[u8] = include_bytes!("../app.ico");
     if let Ok(img) = image::load_from_memory_with_format(ICO_BYTES, image::ImageFormat::Ico) {
         let rgba = img.into_rgba8();
         let (w, h) = rgba.dimensions();
         if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), w, h) {
-            return icon;
+            return Ok(icon);
         }
     }
 
@@ -137,5 +137,5 @@ fn load_tray_icon() -> Icon {
             }
         }
     }
-    Icon::from_rgba(buf, w, h).expect("fallback tray icon valid")
+    Icon::from_rgba(buf, w, h).map_err(|e| anyhow::anyhow!("Falha ao criar ícone da bandeja: {e}"))
 }

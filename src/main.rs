@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+mod platform;
 mod popup;
 mod tray;
 mod webhook;
@@ -77,134 +78,13 @@ struct MainIpcRequest {
     args: Vec<Value>,
 }
 
-fn ensure_single_instance() -> bool {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateMutexW(
-            lp_mutex_attributes: *const std::ffi::c_void,
-            b_initial_owner: i32,
-            lp_name: *const u16,
-        ) -> *mut std::ffi::c_void;
-    }
-
-    const ERROR_ALREADY_EXISTS: u32 = 183;
-    let mutex_name: Vec<u16> = "Global\\LanAPP_SingleInstance_v2\0"
-        .encode_utf16()
-        .collect();
-    let title_w: Vec<u16> = "LanAPP\0".encode_utf16().collect();
-
-    unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
-        if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-            }
-            return false;
-        }
-    }
-    true
-}
-
-fn set_app_user_model_id() {
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
-    }
-    let id: Vec<u16> = "LanHouse.LanAPP.MediaStudio.2\0"
-        .encode_utf16()
-        .collect();
-    unsafe {
-        let _ = SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
-    }
-}
-
-fn apply_window_icon(window: &Window) {
-    use tao::platform::windows::WindowExtWindows;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, SendMessageW, IMAGE_ICON, LR_LOADFROMFILE, WM_SETICON,
-    };
-
-    let ico_path = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("app.ico");
-    if !ico_path.is_file() {
-        return;
-    }
-    let path_w: Vec<u16> = ico_path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hwnd = window.hwnd() as *mut std::ffi::c_void;
-    unsafe {
-        let big = LoadImageW(std::ptr::null_mut(), path_w.as_ptr(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
-        let small = LoadImageW(std::ptr::null_mut(), path_w.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
-        if !big.is_null() {
-            SendMessageW(hwnd, WM_SETICON, 1, big as isize);
-        }
-        if !small.is_null() {
-            SendMessageW(hwnd, WM_SETICON, 0, small as isize);
-        }
-    }
-}
-
-fn open_folder_in_explorer(path: &Path) {
-    if path.exists() {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
-    }
-}
-
-fn pick_folder_dialog(initial: &Path) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let init = initial.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $d.SelectedPath = '{init}'; \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if chosen.is_empty() {
-        None
-    } else {
-        Some(chosen)
-    }
-}
-
-fn trim_process_memory() {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-        unsafe {
-            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-        }
-    }
-}
-
 fn main() {
-    if !ensure_single_instance() {
+    if !platform::ensure_single_instance() {
         return;
     }
 
-    set_app_user_model_id();
-    std::env::set_var(
-        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        "--disk-cache-size=33554432 --media-cache-size=16777216 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-default-apps --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
-    );
+    platform::set_app_user_model_id();
+    platform::configure_webview_env();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -341,7 +221,7 @@ fn main() {
         .build(&event_loop)
         .expect("Falha ao criar janela principal");
 
-    apply_window_icon(&main_window);
+    platform::apply_window_icon(&main_window);
 
     let main_webview = build_main_webview(
         &main_window,
@@ -409,7 +289,7 @@ fn main() {
                 if let Some(pw) = &popup_win {
                     if pw.window.id() == window_id {
                         popup_win = None;
-                        trim_process_memory();
+                        platform::trim_process_memory();
                         return;
                     }
                 }
@@ -425,7 +305,7 @@ fn main() {
                         main_window.set_visible(false);
                         main_visible = false;
                         spawn_cookie_save(&browser, &rt, &base_dir, &proxy, None, false);
-                        trim_process_memory();
+                        platform::trim_process_memory();
                     } else {
                         let _ = proxy.send_event(UserEvent::Shutdown);
                     }
@@ -645,7 +525,7 @@ fn main() {
                         let cur_theme = config.read().unwrap().theme.clone();
                         create_browser_tab(&mut browser, &main_window, None, &cur_theme, &proxy);
                     }
-                    trim_process_memory();
+                    platform::trim_process_memory();
                     if main_visible {
                         push_browser_state(&browser, &main_webview);
                     }
@@ -1305,11 +1185,13 @@ async fn handle_main_ipc(
                 "cfg": cfg,
                 "items": items,
                 "queue_paused": queue_paused,
+                "platform": platform::platform_name(),
+                "is_macos": platform::is_macos(),
             }))
         }
 
         "paste_clipboard" => {
-            let txt = popup::read_clipboard_text().unwrap_or_default();
+            let txt = platform::read_clipboard_text().unwrap_or_default();
             let links = url_utils::extrair_links(&txt, true);
             Ok(Value::String(links.join("\n")))
         }
@@ -1434,7 +1316,7 @@ async fn handle_main_ipc(
         }
         "cleanup_storage" => {
             let freed_bytes = downloader::limpar_caches_e_calcular_economia(base_dir);
-            trim_process_memory();
+            platform::trim_process_memory();
             let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
             Ok(json!({ "freed_bytes": freed_bytes, "freed_mb": (freed_mb * 10.0).round() / 10.0 }))
         }
@@ -1449,7 +1331,7 @@ async fn handle_main_ipc(
                 c.quick_dir(base_dir)
                     .unwrap_or_else(|_| base_dir.join("downloads_rapidos"))
             };
-            open_folder_in_explorer(&dir);
+            platform::open_folder(&dir);
             Ok(Value::Null)
         }
         "open_clients_dir" => {
@@ -1458,12 +1340,12 @@ async fn handle_main_ipc(
                 c.clients_dir_path(base_dir)
                     .unwrap_or_else(|_| base_dir.join("clientes"))
             };
-            open_folder_in_explorer(&dir);
+            platform::open_folder(&dir);
             Ok(Value::Null)
         }
         "open_folder" => {
             if let Some(p) = args.first().and_then(|v| v.as_str()) {
-                open_folder_in_explorer(Path::new(p));
+                platform::open_folder(Path::new(p));
             }
             Ok(Value::Null)
         }
@@ -1482,7 +1364,7 @@ async fn handle_main_ipc(
                 c.quick_dir(base_dir)
                     .unwrap_or_else(|_| base_dir.join("downloads_rapidos"))
             };
-            let chosen = tokio::task::spawn_blocking(move || pick_folder_dialog(&cur))
+            let chosen = tokio::task::spawn_blocking(move || platform::pick_folder_dialog(&cur))
                 .await
                 .ok()
                 .flatten();

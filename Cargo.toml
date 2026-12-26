@@ -20,11 +20,17 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 
-# Desktop / WebView / Tray / Windows APIs
+# Desktop / WebView / Tray / Cross-platform APIs
 tao = "0.30"
 wry = "0.47"
 tray-icon = "0.19"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+directories = "5"
+arboard = "3"
+rfd = "0.15"
+fs2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
@@ -33,6 +39,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_FileSystem",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 lto = "thin"

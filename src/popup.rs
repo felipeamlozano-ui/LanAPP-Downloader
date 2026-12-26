@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopWindowTarget;
+#[cfg(windows)]
 use tao::platform::windows::WindowBuilderExtWindows;
 use tao::window::{Window, WindowBuilder};
 use wry::{WebView, WebViewBuilder};
 
+use crate::platform;
 use webhook_musicas::config::AppConfig;
 use webhook_musicas::url_utils;
 
@@ -25,34 +27,7 @@ pub struct PopupWindow {
 }
 
 pub fn read_clipboard_text() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-
-    const CF_UNICODETEXT: u32 = 13;
-
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let mut result = None;
-        let handle = GetClipboardData(CF_UNICODETEXT);
-        if !handle.is_null() {
-            let ptr = GlobalLock(handle) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while len < 65536 && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                result = Some(String::from_utf16_lossy(slice));
-                GlobalUnlock(handle);
-            }
-        }
-        CloseClipboard();
-        result
-    }
+    platform::read_clipboard_text()
 }
 
 pub fn spawn_clipboard_watcher<FSilent, FPopup>(
@@ -64,13 +39,11 @@ pub fn spawn_clipboard_watcher<FSilent, FPopup>(
     FSilent: Fn(String) + Send + Sync + 'static,
     FPopup: Fn(ClipboardTrigger) + Send + Sync + 'static,
 {
-    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
-
     std::thread::Builder::new()
         .name("clipboard-watcher".to_string())
         .spawn(move || {
-            let mut last_seq = unsafe { GetClipboardSequenceNumber() };
-            let mut last_text = read_clipboard_text().unwrap_or_default();
+            let mut last_seq = platform::clipboard_change_token();
+            let mut last_text = platform::read_clipboard_text().unwrap_or_default();
             let mut last_captured: HashMap<String, Instant> = HashMap::new();
 
             while !shutdown.load(Ordering::Relaxed) {
@@ -84,17 +57,17 @@ pub fn spawn_clipboard_watcher<FSilent, FPopup>(
                     cfg.clipboard_mode.clone()
                 };
                 if mode == "off" {
-                    last_seq = unsafe { GetClipboardSequenceNumber() };
+                    last_seq = platform::clipboard_change_token();
                     continue;
                 }
 
-                let seq = unsafe { GetClipboardSequenceNumber() };
+                let seq = platform::clipboard_change_token();
                 if seq == last_seq {
                     continue;
                 }
                 last_seq = seq;
 
-                let Some(text) = read_clipboard_text() else {
+                let Some(text) = platform::read_clipboard_text() else {
                     continue;
                 };
                 let trimmed = text.trim();
@@ -147,16 +120,17 @@ where
     let x = (sw - w - 18.0).max(12.0);
     let y = (sh - h - 54.0).max(12.0);
 
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new()
         .with_title("LanAPP QuickCapture")
         .with_inner_size(LogicalSize::new(w, h))
         .with_position(LogicalPosition::new(x, y))
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)
-        .with_resizable(false)
-        .with_skip_taskbar(true)
-        .build(event_loop)?;
+        .with_resizable(false);
+    #[cfg(windows)]
+    let builder = builder.with_skip_taskbar(true);
+    let window = builder.build(event_loop)?;
 
     let url_for_ipc = trigger.url.clone();
     let html = build_popup_html(
