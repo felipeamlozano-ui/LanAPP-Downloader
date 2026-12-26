@@ -31,7 +31,8 @@ if [[ ! -f "${SCRIPT_DIR}/Info.plist" ]]; then
 fi
 
 STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "${STAGE_DIR}"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${STAGE_DIR}" "${WORK_DIR}"' EXIT
 
 mkdir -p "${OUT_DIR}"
 
@@ -61,13 +62,13 @@ done
 
 # Generate AppIcon.icns from app.ico if sips and iconutil are available
 if [[ -f "${REPO_ROOT}/app.ico" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-    ICONSET_DIR="${STAGE_DIR}/AppIcon.iconset"
+    ICONSET_DIR="${WORK_DIR}/AppIcon.iconset"
     mkdir -p "${ICONSET_DIR}"
-    if sips -s format png "${REPO_ROOT}/app.ico" --out "${STAGE_DIR}/icon_base.png" >/dev/null 2>&1; then
+    if sips -s format png "${REPO_ROOT}/app.ico" --out "${WORK_DIR}/icon_base.png" >/dev/null 2>&1; then
         for size in 16 32 128 256 512; do
-            sips -z "${size}" "${size}" "${STAGE_DIR}/icon_base.png" --out "${ICONSET_DIR}/icon_${size}x${size}.png" >/dev/null 2>&1 || true
+            sips -z "${size}" "${size}" "${WORK_DIR}/icon_base.png" --out "${ICONSET_DIR}/icon_${size}x${size}.png" >/dev/null 2>&1 || true
             double=$((size * 2))
-            sips -z "${double}" "${double}" "${STAGE_DIR}/icon_base.png" --out "${ICONSET_DIR}/icon_${size}x${size}@2x.png" >/dev/null 2>&1 || true
+            sips -z "${double}" "${double}" "${WORK_DIR}/icon_base.png" --out "${ICONSET_DIR}/icon_${size}x${size}@2x.png" >/dev/null 2>&1 || true
         done
         iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns" >/dev/null 2>&1 || \
             echo "Warning: iconutil failed; continuing without AppIcon.icns." >&2
