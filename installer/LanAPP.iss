@@ -1,6 +1,6 @@
 ; Instalador do LanAPP Downloader (Inno Setup 6)
 #define MyAppName "LanAPP Downloader"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #define MyAppPublisher "LanAPP"
 #define MyAppURL "https://github.com/felipeamlozano-ui/LanAPP-Downloader"
 #define MyAppExeName "webhook_musicas.exe"

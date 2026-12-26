@@ -62,13 +62,17 @@ const ENCODERS_H264_GPU: &[&str] = &["h264_amf", "h264_nvenc", "h264_qsv", "h264
 
 const LOGIN_FLAGS: &[&str] = &[
     "empty media response",
+    "only works when logged-in",
     "login",
     "cookies",
     "rate-limit",
     "restricted",
     "sign in",
     "confirm you're not a bot",
-    "age",
+    "confirm you\u{2019}re not a bot",
+    "confirm your age",
+    "age-restricted",
+    "age restricted",
     "http error 403",
     "http error 429",
     "http error 401",
@@ -77,11 +81,20 @@ const LOGIN_FLAGS: &[&str] = &[
 ];
 
 const NO_VIDEO_FLAGS: &[&str] = &[
+    "no video could be found",
     "no video",
     "there is no video",
     "no formats",
     "requested format is not available",
 ];
+
+const MIN_MEDIA_BYTES: u64 = 1024;
+const VALID_MEDIA_EXTS: &[&str] = &[
+    "mp3", "mp4", "m4a", "webm", "mkv", "ogg", "opus", "wav", "flac", "aac", "mov",
+];
+const YTDLP_JSON_TIMEOUT: Duration = Duration::from_secs(45);
+const YTDLP_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 const PENALIZADOS_YT: &[&str] = &[
     "react",
@@ -95,9 +108,12 @@ const PENALIZADOS_YT: &[&str] = &[
 static FFMPEG_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static AGY_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static YTDLP_UPDATE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static YTDLP_EXEC_LOCK: OnceLock<tokio::sync::RwLock<()>> = OnceLock::new();
 static YTDLP_LAST_UPDATE_TRY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static GPU_ENCODER_CACHE: OnceLock<String> = OnceLock::new();
 static TITLE_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static IMPERSONATE_CHROME_CACHE: OnceLock<bool> = OnceLock::new();
+static INVALIDATED_SESSIONS: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
 
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CACHE_ENTRIES: usize = 256;
@@ -105,8 +121,6 @@ const YTDLP_UPDATE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 const EXTRACTION_RETRY_FLAGS: &[&str] = &[
     "format",
-    "no video",
-    "there is no video",
     "no formats",
     "requested format is not available",
     "sabr",
@@ -123,8 +137,243 @@ const EXTRACTION_RETRY_FLAGS: &[&str] = &[
     "empty media response",
 ];
 
+fn invalidated_sessions() -> &'static std::sync::Mutex<HashSet<String>> {
+    INVALIDATED_SESSIONS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CookieSessionStatus {
+    pub plataforma: String,
+    pub status: String, // "ok" | "anonimo" | "sem_sessao" | "expirada"
+    pub detalhe: String,
+}
+
+/// Marca uma plataforma como tendo sessão invalidada em memória (quando o servidor rejeita
+/// autenticação mesmo com cookies presentes).
+pub fn marcar_sessao_invalidada(plataforma: &str) {
+    let key = plataforma.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut set) = invalidated_sessions().lock() {
+        set.insert(key);
+    }
+}
+
+fn sessao_esta_invalidada(plataforma: &str) -> bool {
+    let key = plataforma.trim().to_ascii_lowercase();
+    invalidated_sessions()
+        .lock()
+        .map(|set| set.contains(&key))
+        .unwrap_or(false)
+}
+
+/// Diagnostica o estado de sessão do `cookies.txt` em 2 camadas (estrutura + invalidação reativa)
+/// SEM expor valores de cookies.
+pub fn diagnosticar_sessoes_cookies(base_dir: &Path) -> Vec<CookieSessionStatus> {
+    struct PlatformRule {
+        nome: &'static str,
+        dominios: &'static [&'static str],
+        chaves_any: &'static [&'static str],
+        chaves_all: &'static [&'static str],
+    }
+
+    const RULES: &[PlatformRule] = &[
+        PlatformRule {
+            nome: "YouTube",
+            dominios: &["youtube.com"],
+            chaves_any: &["SID", "SAPISID", "LOGIN_INFO"],
+            chaves_all: &[],
+        },
+        PlatformRule {
+            nome: "Instagram",
+            dominios: &["instagram.com"],
+            chaves_any: &["sessionid", "ds_user_id"],
+            chaves_all: &[],
+        },
+        PlatformRule {
+            nome: "Facebook",
+            dominios: &["facebook.com"],
+            chaves_any: &[],
+            chaves_all: &["c_user", "xs"],
+        },
+        PlatformRule {
+            nome: "TikTok",
+            dominios: &["tiktok.com"],
+            chaves_any: &["sessionid"],
+            chaves_all: &[],
+        },
+        PlatformRule {
+            nome: "X",
+            dominios: &["x.com", "twitter.com"],
+            chaves_any: &["auth_token"],
+            chaves_all: &[],
+        },
+        PlatformRule {
+            nome: "Vimeo",
+            dominios: &["vimeo.com"],
+            chaves_any: &["vuid", "vimeo"],
+            chaves_all: &[],
+        },
+    ];
+
+    let cookies_path = base_dir.join("cookies.txt");
+    let content = std::fs::read_to_string(&cookies_path).unwrap_or_default();
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    // Coleta (dominio_lower, nome_cookie, expirado) sem armazenar o valor do cookie
+    let mut entries: Vec<(String, String, bool)> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("#HttpOnly_")) {
+            continue;
+        }
+        let cleaned = trimmed.strip_prefix("#HttpOnly_").unwrap_or(trimmed);
+        let cols: Vec<&str> = cleaned.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0].trim_start_matches('.').to_ascii_lowercase();
+        let expiry = cols[4].trim().parse::<i64>().unwrap_or(0);
+        let name = cols[5].trim().to_string();
+        let value_nonempty = !cols[6].trim().is_empty();
+        if name.is_empty() || !value_nonempty {
+            continue;
+        }
+        let expired = expiry > 0 && now_epoch > 0 && expiry < now_epoch;
+        entries.push((domain, name, expired));
+    }
+
+    let file_missing = content.trim().is_empty();
+    let mut out = Vec::with_capacity(RULES.len());
+
+    for rule in RULES {
+        if file_missing {
+            out.push(CookieSessionStatus {
+                plataforma: rule.nome.to_string(),
+                status: "sem_sessao".to_string(),
+                detalhe: "cookies.txt ausente ou vazio".to_string(),
+            });
+            continue;
+        }
+
+        let domain_entries: Vec<&(String, String, bool)> = entries
+            .iter()
+            .filter(|(d, _, _)| {
+                rule.dominios
+                    .iter()
+                    .any(|rd| d == rd || d.ends_with(&format!(".{rd}")))
+            })
+            .collect();
+
+        if domain_entries.is_empty() {
+            out.push(CookieSessionStatus {
+                plataforma: rule.nome.to_string(),
+                status: "sem_sessao".to_string(),
+                detalhe: "Nenhum cookie encontrado para este domínio".to_string(),
+            });
+            continue;
+        }
+
+        let has_valid_key = |k: &str| {
+            domain_entries
+                .iter()
+                .any(|(_, name, expired)| name == k && !*expired)
+        };
+        let has_any_key = |k: &str| domain_entries.iter().any(|(_, name, _)| name == k);
+
+        let present_ok = if !rule.chaves_all.is_empty() {
+            rule.chaves_all.iter().all(|k| has_valid_key(k))
+        } else {
+            rule.chaves_any.iter().any(|k| has_valid_key(k))
+        };
+        let present_expired = !present_ok
+            && if !rule.chaves_all.is_empty() {
+                rule.chaves_all.iter().all(|k| has_any_key(k))
+            } else {
+                rule.chaves_any.iter().any(|k| has_any_key(k))
+            };
+
+        if present_ok {
+            if sessao_esta_invalidada(rule.nome) {
+                out.push(CookieSessionStatus {
+                    plataforma: rule.nome.to_string(),
+                    status: "expirada".to_string(),
+                    detalhe: "Sessão rejeitada pelo servidor — faça login novamente na aba Explorar".to_string(),
+                });
+            } else {
+                out.push(CookieSessionStatus {
+                    plataforma: rule.nome.to_string(),
+                    status: "ok".to_string(),
+                    detalhe: "Cookies de sessão presentes".to_string(),
+                });
+            }
+        } else if present_expired {
+            out.push(CookieSessionStatus {
+                plataforma: rule.nome.to_string(),
+                status: "expirada".to_string(),
+                detalhe: "Cookies de sessão expirados — renove na aba Explorar".to_string(),
+            });
+        } else {
+            out.push(CookieSessionStatus {
+                plataforma: rule.nome.to_string(),
+                status: "anonimo".to_string(),
+                detalhe: "Apenas cookies anônimos — faça login na aba Explorar se necessário".to_string(),
+            });
+        }
+    }
+
+    out
+}
+
+fn supports_impersonate_chrome() -> bool {
+    *IMPERSONATE_CHROME_CACHE.get_or_init(|| {
+        let ytdlp_bin = tool_bin_or_name("yt-dlp");
+        let mut cmd = std::process::Command::new(&ytdlp_bin);
+        cmd.arg("--list-impersonate-targets")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_std_cmd_flags(&mut cmd);
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return false;
+                    }
+                    let mut buf = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = stdout.read_to_string(&mut buf);
+                    }
+                    return buf.to_ascii_lowercase().contains("chrome");
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+}
+
 fn ytdlp_update_semaphore() -> &'static Arc<Semaphore> {
     YTDLP_UPDATE_SEM.get_or_init(|| Arc::new(Semaphore::new(1)))
+}
+
+fn ytdlp_exec_lock() -> &'static tokio::sync::RwLock<()> {
+    YTDLP_EXEC_LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
 }
 
 fn ytdlp_last_update_try() -> &'static Mutex<Option<Instant>> {
@@ -203,6 +452,19 @@ impl CookieSource {
         self.cookie_file.is_some() || self.cookies_from_browser.is_some()
     }
 
+    /// Cria uma cópia isolada do `cookies.txt` para evitar que múltiplos `yt-dlp`
+    /// concorrentes corrompam ou sobrescrevam o arquivo mestre (ex.: removendo `c_user`/`xs`).
+    pub fn snapshot_cookie_file(&self) -> Option<TempCookieGuard> {
+        let src = self.cookie_file.as_ref()?;
+        let content = std::fs::read(src).ok()?;
+        if content.is_empty() {
+            return None;
+        }
+        let tmp_path = std::env::temp_dir().join(format!("lanapp_cookies_{}.txt", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp_path, content).ok()?;
+        Some(TempCookieGuard(tmp_path))
+    }
+
     pub fn append_args(&self, args: &mut Vec<String>) {
         if let Some(ref path) = self.cookie_file {
             args.push("--cookies".to_string());
@@ -214,6 +476,14 @@ impl CookieSource {
     }
 }
 
+pub struct TempCookieGuard(pub PathBuf);
+
+impl Drop for TempCookieGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YtdlpAttempt {
     pub use_cookies: bool,
@@ -221,18 +491,38 @@ pub struct YtdlpAttempt {
     pub format_override: Option<&'static str>,
 }
 
+fn contains_age_restriction(low: &str) -> bool {
+    low.contains("confirm your age")
+        || low.contains("age-restricted")
+        || low.contains("age restricted")
+}
+
 pub fn montar_tentativas_ytdlp(eh_yt: bool, has_cookies: bool) -> Vec<YtdlpAttempt> {
-    let mut attempts = vec![YtdlpAttempt {
-        use_cookies: false,
-        player_client: None,
-        format_override: None,
-    }];
-    if has_cookies {
+    let mut attempts = Vec::new();
+    if eh_yt && has_cookies {
         attempts.push(YtdlpAttempt {
             use_cookies: true,
             player_client: None,
             format_override: None,
         });
+        attempts.push(YtdlpAttempt {
+            use_cookies: false,
+            player_client: None,
+            format_override: None,
+        });
+    } else {
+        attempts.push(YtdlpAttempt {
+            use_cookies: false,
+            player_client: None,
+            format_override: None,
+        });
+        if has_cookies {
+            attempts.push(YtdlpAttempt {
+                use_cookies: true,
+                player_client: None,
+                format_override: None,
+            });
+        }
     }
     if eh_yt {
         attempts.push(YtdlpAttempt {
@@ -268,6 +558,11 @@ pub fn montar_tentativas_ytdlp(eh_yt: bool, has_cookies: bool) -> Vec<YtdlpAttem
             player_client: None,
             format_override: Some("best"),
         });
+        attempts.push(YtdlpAttempt {
+            use_cookies: false,
+            player_client: None,
+            format_override: Some("best"),
+        });
     }
     attempts
 }
@@ -282,12 +577,22 @@ pub fn precisa_retry_extracao(msg: &str) -> bool {
 
 pub fn erro_elegivel_update_ytdlp(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
-    if low.contains("private") || low.contains("members-only") || low.contains("429") || low.contains("rate-limit") {
+    if low.contains("private")
+        || low.contains("members-only")
+        || low.contains("429")
+        || low.contains("rate-limit")
+        || low.contains("no video found")
+        || low.contains("no video could be found")
+        || low.contains("there is no video")
+        || low.contains("confirm your age")
+        || low.contains("only works when logged-in")
+    {
         return false;
     }
     EXTRACTION_RETRY_FLAGS.iter().any(|f| low.contains(f))
         || low.contains("sign in")
         || low.contains("confirm you're not a bot")
+        || low.contains("confirm you\u{2019}re not a bot")
 }
 
 pub fn precisa_retry_auth(msg: &str) -> bool {
@@ -305,14 +610,20 @@ pub fn eh_erro_cookie_ou_sessao(msg: &str) -> bool {
 
 pub fn traduzir_erro(raw: &str) -> String {
     let msg = raw.to_ascii_lowercase();
+    if contains_age_restriction(&msg) {
+        return "Conteúdo com restrição de idade — faça login na aba Explorar".to_string();
+    }
+    if msg.contains("empty media response") {
+        return "Instagram retornou resposta vazia — o post pode ter sido removido ou exige login na aba Explorar".to_string();
+    }
+    if msg.contains("only works when logged-in") {
+        return "Este vídeo do Vimeo exige login — entre na sua conta na aba Explorar e tente de novo".to_string();
+    }
     if msg.contains("sign in") || msg.contains("bot") || msg.contains("cookies") || msg.contains("login") {
         return "Site exigiu login/verificação — entre na sua conta na aba Explorar e tente de novo".to_string();
     }
     if msg.contains("private") || msg.contains("members-only") || msg.contains("unavailable") {
         return "Vídeo privado, exclusivo para membros ou indisponível".to_string();
-    }
-    if msg.contains("age") {
-        return "Conteúdo com restrição de idade — faça login na aba Explorar".to_string();
     }
     if msg.contains("429") || msg.contains("rate-limit") {
         return "Limite temporário de requisições (429) — aguarde alguns instantes e tente de novo".to_string();
@@ -320,8 +631,14 @@ pub fn traduzir_erro(raw: &str) -> String {
     if msg.contains("403") || msg.contains("401") {
         return "Acesso bloqueado pelo servidor (403/401) — tente via navegador Explorar".to_string();
     }
+    if msg.contains("no video could be found")
+        || msg.contains("no video found")
+        || msg.contains("there is no video")
+    {
+        return "Nenhum vídeo encontrado nesse link (post sem vídeo ou requer login na aba Explorar)".to_string();
+    }
     if msg.contains("requested format is not available") || msg.contains("no formats") {
-        return "Formato indisponível no YouTube — atualize o yt-dlp ou renove os cookies na aba Explorar".to_string();
+        return "Formato indisponível — atualize o yt-dlp ou renove os cookies na aba Explorar".to_string();
     }
     if msg.contains("unsupported url") {
         return "URL não suportada pelo extrator".to_string();
@@ -334,6 +651,7 @@ pub fn traduzir_erro(raw: &str) -> String {
 }
 
 fn configure_cmd_flags(cmd: &mut Command) {
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(PROC_FLAGS);
@@ -342,6 +660,11 @@ fn configure_cmd_flags(cmd: &mut Command) {
     {
         let _ = cmd;
     }
+}
+
+fn configure_ytdlp_env(cmd: &mut Command) {
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
 }
 
 fn configure_std_cmd_flags(cmd: &mut std::process::Command) {
@@ -480,6 +803,7 @@ fn append_common_ytdlp_args(
     cookies: &CookieSource,
     use_cookies: bool,
     player_client: Option<&str>,
+    impersonate_chrome: bool,
 ) {
     args.extend([
         "--concurrent-fragments".to_string(),
@@ -521,6 +845,11 @@ fn append_common_ytdlp_args(
     if let Some(client) = player_client {
         args.push("--extractor-args".to_string());
         args.push(format!("youtube:player-client={client}"));
+    }
+
+    if impersonate_chrome {
+        args.push("--impersonate".to_string());
+        args.push("chrome".to_string());
     }
 }
 
@@ -571,7 +900,6 @@ fn limpar_dir_caches_browser(base_dir: &Path) -> u64 {
         eb_default.join("Code Cache"),
         eb_default.join("GPUCache"),
         eb_default.join("Media Cache"),
-        eb_default.join("Service Worker").join("CacheStorage"),
         base_dir.join("browser_profile").join("EBWebView").join("GrShaderCache"),
         base_dir.join("browser_profile").join("EBWebView").join("ShaderCache"),
     ];
@@ -788,7 +1116,7 @@ struct FfprobeStream {
     height: Option<u32>,
 }
 
-async fn inspecionar_codecs(path: &Path) -> (String, String, u32) {
+async fn inspecionar_codecs(path: &Path) -> Option<(String, String, u32)> {
     let mut cmd = Command::new(tool_bin_or_name("ffprobe"));
     cmd.args([
         "-v",
@@ -800,21 +1128,33 @@ async fn inspecionar_codecs(path: &Path) -> (String, String, u32) {
     ])
     .arg(path)
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     configure_cmd_flags(&mut cmd);
 
-    let Ok(out) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
-        return (String::new(), String::new(), 0);
-    };
-    let Ok(out) = out else {
-        return (String::new(), String::new(), 0);
+    let out = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            warn!("ffprobe falhou ao executar para '{}': {e}; usando remux/copy seguro", path.display());
+            return None;
+        }
+        Err(_) => {
+            warn!("ffprobe atingiu timeout (10s) para '{}'; usando remux/copy seguro", path.display());
+            return None;
+        }
     };
     if !out.status.success() {
-        return (String::new(), String::new(), 0);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let cut: String = err.trim().chars().take(200).collect();
+        warn!("ffprobe retornou erro para '{}': {cut}; usando remux/copy seguro", path.display());
+        return None;
     }
 
-    let Ok(parsed) = serde_json::from_slice::<FfprobeOutput>(&out.stdout) else {
-        return (String::new(), String::new(), 0);
+    let parsed = match serde_json::from_slice::<FfprobeOutput>(&out.stdout) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("ffprobe retornou JSON inválido para '{}': {e}; usando remux/copy seguro", path.display());
+            return None;
+        }
     };
 
     let mut vcodec = String::new();
@@ -834,27 +1174,126 @@ async fn inspecionar_codecs(path: &Path) -> (String, String, u32) {
         }
     }
 
-    (vcodec, acodec, height)
+    if vcodec.is_empty() && acodec.is_empty() {
+        warn!("ffprobe não encontrou streams em '{}'; usando remux/copy seguro", path.display());
+        return None;
+    }
+
+    Some((vcodec, acodec, height))
 }
 
-async fn run_ffmpeg_serialized(args: &[String]) -> bool {
-    let _permit = match ffmpeg_semaphore().acquire().await {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
+async fn run_ffmpeg_serialized(args: &[String], cancel: &AtomicBool) -> Result<(), DownloadError> {
+    let _permit = ffmpeg_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| DownloadError::Failed("Semáforo do ffmpeg indisponível".to_string()))?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+
     let mut cmd = Command::new(tool_bin_or_name("ffmpeg"));
     cmd.args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     configure_cmd_flags(&mut cmd);
 
-    match cmd.output().await {
-        Ok(out) => out.status.success(),
-        Err(e) => {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| {
             warn!("Falha ao executar ffmpeg: {e}");
-            false
+            DownloadError::Failed(format!("Falha ao iniciar ffmpeg: {e}"))
+        })?;
+
+    let stderr = child.stderr.take();
+    let stderr_handle = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(err) = stderr {
+            let mut reader = BufReader::new(err);
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if buf.len() >= MAX_STDERR_BYTES {
+                            continue;
+                        }
+                        let raw = String::from_utf8_lossy(&line_buf);
+                        let line = raw.trim_end_matches(['\r', '\n']);
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                        if line.len() <= remaining {
+                            buf.push_str(line);
+                        } else {
+                            let cut: String = line.chars().take(remaining).collect();
+                            buf.push_str(&cut);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
+        buf
+    });
+
+    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(DownloadError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_text = stderr_handle.await.unwrap_or_default();
+            let summary = summarize_stderr(&stderr_text);
+            warn!("ffmpeg atingiu timeout (15 min): {summary}");
+            return Err(DownloadError::Failed(format!(
+                "Conversão ffmpeg excedeu o tempo limite (15 min): {summary}"
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(DownloadError::Failed(format!("Erro ao aguardar ffmpeg: {e}")));
+            }
+        }
+    };
+
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+    if !status.success() {
+        let summary = summarize_stderr(&stderr_text);
+        warn!("ffmpeg encerrou com status {:?}: {summary}", status.code());
+        return Err(DownloadError::Failed(format!(
+            "Falha no ffmpeg ({}): {summary}",
+            status.code().map(|c| c.to_string()).unwrap_or_else(|| "sinal".to_string())
+        )));
     }
+    Ok(())
+}
+
+fn summarize_stderr(stderr: &str) -> String {
+    let tail_lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail_lines.is_empty() {
+        return "sem detalhes no stderr".to_string();
+    }
+    tail_lines.join(" | ").chars().take(240).collect()
 }
 
 async fn converter_para_mp3(
@@ -862,7 +1301,8 @@ async fn converter_para_mp3(
     destino_mp3: &Path,
     titulo_tag: Option<&str>,
     bitrate: &str,
-) -> bool {
+    cancel: &AtomicBool,
+) -> Result<(), DownloadError> {
     let br = if bitrate == "320k" { "320k" } else { "192k" };
     let mut args = vec![
         "-y".to_string(),
@@ -890,20 +1330,26 @@ async fn converter_para_mp3(
         }
     }
     args.push(destino_mp3.to_string_lossy().into_owned());
-    if !run_ffmpeg_serialized(&args).await {
-        return false;
-    }
-    tokio::fs::metadata(destino_mp3)
+    run_ffmpeg_serialized(&args, cancel).await?;
+    let size = tokio::fs::metadata(destino_mp3)
         .await
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
+        .map(|m| if m.is_file() { m.len() } else { 0 })
+        .unwrap_or(0);
+    if size < MIN_MEDIA_BYTES {
+        return Err(DownloadError::Failed(format!(
+            "Arquivo MP3 convertido é inválido ou pequeno demais ({size} bytes)"
+        )));
+    }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ytdlp_download(
     target: &str,
     extra_args: &[String],
     cookies: &CookieSource,
     attempt: &YtdlpAttempt,
+    impersonate_chrome: bool,
     base_pct: f32,
     span_pct: f32,
     on_progress: Option<&ProgressFn>,
@@ -932,8 +1378,28 @@ async fn run_ytdlp_download(
         extra_args
     };
 
+    let _cookie_guard = if attempt.use_cookies {
+        cookies.snapshot_cookie_file()
+    } else {
+        None
+    };
+    let effective_cookies = if let Some(ref g) = _cookie_guard {
+        CookieSource {
+            cookie_file: Some(g.0.clone()),
+            cookies_from_browser: None,
+        }
+    } else {
+        cookies.clone()
+    };
+
     let mut args = Vec::new();
-    append_common_ytdlp_args(&mut args, cookies, attempt.use_cookies, attempt.player_client);
+    append_common_ytdlp_args(
+        &mut args,
+        &effective_cookies,
+        attempt.use_cookies,
+        attempt.player_client,
+        impersonate_chrome,
+    );
     args.extend(effective_args.iter().cloned());
     args.extend([
         "--newline".to_string(),
@@ -945,11 +1411,13 @@ async fn run_ytdlp_download(
         target.to_string(),
     ]);
 
+    let _exec_guard = ytdlp_exec_lock().read().await;
     let ytdlp_bin = tool_bin_or_name("yt-dlp");
     let mut cmd = Command::new(&ytdlp_bin);
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_ytdlp_env(&mut cmd);
     configure_cmd_flags(&mut cmd);
 
     let mut child = cmd
@@ -964,20 +1432,30 @@ async fn run_ytdlp_download(
     let stderr_handle = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(err) = stderr {
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if buf.len() >= MAX_STDERR_BYTES {
-                    continue;
-                }
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
-                if line.len() <= remaining {
-                    buf.push_str(&line);
-                } else {
-                    let cut: String = line.chars().take(remaining).collect();
-                    buf.push_str(&cut);
+            let mut reader = BufReader::new(err);
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if buf.len() >= MAX_STDERR_BYTES {
+                            continue;
+                        }
+                        let raw = String::from_utf8_lossy(&line_buf);
+                        let line = raw.trim_end_matches(['\r', '\n']);
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                        if line.len() <= remaining {
+                            buf.push_str(line);
+                        } else {
+                            let cut: String = line.chars().take(remaining).collect();
+                            buf.push_str(&cut);
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
         }
@@ -985,17 +1463,35 @@ async fn run_ytdlp_download(
     });
 
     let mut title_out: Option<String> = None;
+    let mut last_activity = Instant::now();
 
     if let Some(out) = stdout {
-        let mut reader = BufReader::new(out).lines();
+        let mut reader = BufReader::new(out);
+        let mut line_buf = Vec::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(DownloadError::Cancelled);
             }
-            match tokio::time::timeout(Duration::from_millis(250), reader.next_line()).await {
-                Ok(Ok(Some(line))) => {
+            if last_activity.elapsed() >= YTDLP_STALL_TIMEOUT {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(DownloadError::Failed(
+                    "Tempo esgotado sem progresso (90s) durante o download".to_string(),
+                ));
+            }
+            match tokio::time::timeout(
+                Duration::from_millis(250),
+                reader.read_until(b'\n', &mut line_buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => {
+                    last_activity = Instant::now();
+                    let raw = String::from_utf8_lossy(&line_buf);
+                    let line = raw.trim_end_matches(['\r', '\n']);
                     if let Some(rest) = line.strip_prefix("__LANAPP_TITLE__:") {
                         let t = rest.trim();
                         if !t.is_empty() && t != "NA" {
@@ -1030,8 +1526,8 @@ async fn run_ytdlp_download(
                             }
                         }
                     }
+                    line_buf.clear();
                 }
-                Ok(Ok(None)) => break,
                 Ok(Err(_)) => break,
                 Err(_) => continue,
             }
@@ -1051,7 +1547,15 @@ async fn run_ytdlp_download(
     let stderr_text = stderr_handle.await.unwrap_or_default();
 
     if !status.success() {
-        return Err(DownloadError::Failed(stderr_text));
+        let msg = if stderr_text.trim().is_empty() {
+            match status.code() {
+                Some(code) => format!("yt-dlp encerrou com código {code} sem detalhes"),
+                None => "yt-dlp foi encerrado inesperadamente".to_string(),
+            }
+        } else {
+            stderr_text
+        };
+        return Err(DownloadError::Failed(msg));
     }
 
     Ok(title_out)
@@ -1063,24 +1567,51 @@ async fn run_ytdlp_json(
     cookies: &CookieSource,
     use_cookies: bool,
 ) -> Result<Value, String> {
+    let _cookie_guard = if use_cookies {
+        cookies.snapshot_cookie_file()
+    } else {
+        None
+    };
+    let effective_cookies = if let Some(ref g) = _cookie_guard {
+        CookieSource {
+            cookie_file: Some(g.0.clone()),
+            cookies_from_browser: None,
+        }
+    } else {
+        cookies.clone()
+    };
+
     let mut args = Vec::new();
-    append_common_ytdlp_args(&mut args, cookies, use_cookies, None);
+    append_common_ytdlp_args(&mut args, &effective_cookies, use_cookies, None, false);
     args.push("--dump-single-json".to_string());
     args.push("--no-download".to_string());
     args.extend(extra_args.iter().cloned());
     args.push(url.to_string());
 
+    let _exec_guard = ytdlp_exec_lock().read().await;
     let mut cmd = Command::new(tool_bin_or_name("yt-dlp"));
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_ytdlp_env(&mut cmd);
     configure_cmd_flags(&mut cmd);
 
-    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(YTDLP_JSON_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("timed out ({}s) ao obter metadados", YTDLP_JSON_TIMEOUT.as_secs()))?
+        .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
     serde_json::from_slice::<Value>(&out.stdout).map_err(|e| e.to_string())
+}
+
+fn is_valid_media_ext(ext: &str) -> bool {
+    let low = ext.trim_start_matches('.').to_ascii_lowercase();
+    if matches!(low.as_str(), "unknown_video" | "part" | "ytdl" | "tmp") {
+        return false;
+    }
+    VALID_MEDIA_EXTS.contains(&low.as_str())
 }
 
 fn clean_tmp_prefix(dir: &Path, prefix: &str) {
@@ -1110,11 +1641,11 @@ fn find_downloaded_file(dir: &Path, prefix: &str) -> Option<PathBuf> {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext == "part" || ext == "ytdl" {
+        if !is_valid_media_ext(&ext) {
             continue;
         }
         if let Ok(meta) = std::fs::metadata(&p) {
-            if meta.len() > 0 {
+            if meta.len() >= MIN_MEDIA_BYTES {
                 return Some(p);
             }
         }
@@ -1133,6 +1664,11 @@ async fn maybe_auto_update_ytdlp(on_progress: Option<&ProgressFn>) -> bool {
     }
 
     let Ok(_permit) = ytdlp_update_semaphore().try_acquire() else {
+        return false;
+    };
+
+    // Evita rodar pip install --upgrade enquanto outros downloads estão usando yt-dlp.exe
+    let Ok(_exec_write_guard) = ytdlp_exec_lock().try_write() else {
         return false;
     };
 
@@ -1169,6 +1705,7 @@ pub async fn update_ytdlp() -> Result<String, String> {
 
     let mut cmd = Command::new(&ytdlp_bin);
     cmd.arg("-U").stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_ytdlp_env(&mut cmd);
     configure_cmd_flags(&mut cmd);
 
     if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
@@ -1198,6 +1735,7 @@ pub async fn update_ytdlp() -> Result<String, String> {
         .args(["-m", "pip", "install", "--upgrade", "--quiet", "yt-dlp"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_ytdlp_env(&mut pip_cmd);
     configure_cmd_flags(&mut pip_cmd);
 
     let out = tokio::time::timeout(Duration::from_secs(90), pip_cmd.output())
@@ -1214,6 +1752,41 @@ pub async fn update_ytdlp() -> Result<String, String> {
     }
 }
 
+fn instagram_embed_fallback_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.contains("instagram.com") && !host.contains("instagr.am") {
+        return None;
+    }
+    let path = parsed.path();
+    if path.to_ascii_lowercase().contains("/embed") {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 && (segs[0].eq_ignore_ascii_case("reel") || segs[0].eq_ignore_ascii_case("p")) {
+        let id = segs[1];
+        if !id.is_empty() {
+            return Some(format!("https://www.instagram.com/p/{id}/embed/"));
+        }
+    }
+    None
+}
+
+fn facebook_mobile_fallback_url(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host.contains("facebook.com") || host == "m.facebook.com" {
+        return None;
+    }
+    parsed.set_host(Some("m.facebook.com")).ok()?;
+    Some(parsed.to_string())
+}
+
+fn eh_no_video_fatal(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    NO_VIDEO_FLAGS.iter().any(|f| low.contains(f))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ytdlp_with_fallbacks(
     target: &str,
@@ -1228,18 +1801,31 @@ async fn run_ytdlp_with_fallbacks(
     on_progress: Option<&ProgressFn>,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, DownloadError> {
-    let attempts = montar_tentativas_ytdlp(eh_yt, cookies.is_available());
+    let has_cookies = cookies.is_available();
+    let attempts = montar_tentativas_ytdlp(eh_yt, has_cookies);
     let total = attempts.len();
     let mut last_err_msg = String::new();
+    let mut tried_with_cookies = false;
+    let plataforma = url_utils::identificar_plataforma(target);
+    let can_impersonate = !eh_yt && supports_impersonate_chrome();
 
     for (idx, attempt) in attempts.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
         }
         clean_tmp_prefix(tmp_dir, tmp_prefix);
+        if attempt.use_cookies {
+            tried_with_cookies = true;
+        }
+        // Usa --impersonate chrome APENAS em retry para não-YouTube quando suportado
+        let use_impersonate = !eh_yt && idx > 0 && can_impersonate;
         if idx > 0 {
             if let Some(cb) = on_progress {
-                let cli = attempt.player_client.unwrap_or("padrão");
+                let cli = if use_impersonate {
+                    "impersonate chrome"
+                } else {
+                    attempt.player_client.unwrap_or("padrão")
+                };
                 cb(
                     base_pct,
                     format!("Tentando método alternativo ({}/{total}, {cli})...", idx + 1),
@@ -1251,6 +1837,7 @@ async fn run_ytdlp_with_fallbacks(
             extra_args,
             cookies,
             attempt,
+            use_impersonate,
             base_pct,
             span_pct,
             on_progress,
@@ -1261,6 +1848,20 @@ async fn run_ytdlp_with_fallbacks(
             Ok(title) => return Ok(title),
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
             Err(DownloadError::Failed(err_msg)) => {
+                let low = err_msg.to_ascii_lowercase();
+                if attempt.use_cookies && precisa_retry_auth(&err_msg) {
+                    marcar_sessao_invalidada(plataforma);
+                }
+                if eh_no_video_fatal(&err_msg) {
+                    last_err_msg = err_msg;
+                    info!("Fast-fail {label}: erro definitivo de vídeo ausente/indisponível.");
+                    break;
+                }
+                if contains_age_restriction(&low) && (tried_with_cookies || !has_cookies) {
+                    last_err_msg = err_msg;
+                    info!("Fast-fail {label}: conteúdo com restrição de idade.");
+                    break;
+                }
                 let can_retry = idx + 1 < total && precisa_retry_extracao(&err_msg);
                 last_err_msg = err_msg;
                 if can_retry {
@@ -1271,6 +1872,72 @@ async fn run_ytdlp_with_fallbacks(
                     continue;
                 }
                 break;
+            }
+        }
+    }
+
+    // Fallback Instagram /p/<id>/embed/ quando houver "empty media response"
+    if !cancel.load(Ordering::Relaxed)
+        && last_err_msg.to_ascii_lowercase().contains("empty media response")
+    {
+        if let Some(embed_url) = instagram_embed_fallback_url(target) {
+            info!("Instagram retornou empty media response; tentando fallback embed: {embed_url}");
+            clean_tmp_prefix(tmp_dir, tmp_prefix);
+            let embed_attempt = YtdlpAttempt {
+                use_cookies: false,
+                player_client: None,
+                format_override: Some("best"),
+            };
+            match run_ytdlp_download(
+                &embed_url,
+                extra_args,
+                cookies,
+                &embed_attempt,
+                can_impersonate,
+                base_pct,
+                span_pct,
+                on_progress,
+                cancel,
+            )
+            .await
+            {
+                Ok(title) => return Ok(title),
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Err(DownloadError::Failed(e2)) => {
+                    warn!("Fallback Instagram embed também falhou: {e2}");
+                }
+            }
+        }
+    }
+
+    // Fallback Facebook m.facebook.com quando as tentativas principais falharem
+    if !cancel.load(Ordering::Relaxed) && plataforma == "Facebook" {
+        if let Some(mobile_url) = facebook_mobile_fallback_url(target) {
+            info!("Facebook falhou; tentando fallback mobile: {mobile_url}");
+            clean_tmp_prefix(tmp_dir, tmp_prefix);
+            let mobile_attempt = YtdlpAttempt {
+                use_cookies: false,
+                player_client: None,
+                format_override: Some("best"),
+            };
+            match run_ytdlp_download(
+                &mobile_url,
+                extra_args,
+                cookies,
+                &mobile_attempt,
+                can_impersonate,
+                base_pct,
+                span_pct,
+                on_progress,
+                cancel,
+            )
+            .await
+            {
+                Ok(title) => return Ok(title),
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Err(DownloadError::Failed(e2)) => {
+                    warn!("Fallback m.facebook.com também falhou: {e2}");
+                }
             }
         }
     }
@@ -1292,6 +1959,7 @@ async fn run_ytdlp_with_fallbacks(
                 extra_args,
                 cookies,
                 attempt,
+                !eh_yt && idx > 0 && can_impersonate,
                 base_pct,
                 span_pct,
                 on_progress,
@@ -1303,6 +1971,9 @@ async fn run_ytdlp_with_fallbacks(
                 Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
                 Err(DownloadError::Failed(err_msg)) => {
                     last_err_msg = err_msg;
+                    if eh_no_video_fatal(&last_err_msg) {
+                        break;
+                    }
                     if idx + 1 < retry_attempts.len() && precisa_retry_extracao(&last_err_msg) {
                         continue;
                     }
@@ -1365,7 +2036,9 @@ pub async fn baixar_mp3(
     }
 
     let Some(bruto) = find_downloaded_file(&tmp_dir, "dl.") else {
-        return Ok(None);
+        return Err(DownloadError::Failed(
+            "Nenhum arquivo de áudio válido foi baixado (arquivo ausente, inválido ou menor que 1 KB)".to_string(),
+        ));
     };
 
     if let Some(cb) = on_progress {
@@ -1395,9 +2068,7 @@ pub async fn baixar_mp3(
     } else {
         let mp3_tmp = tmp_dir.join("saida.mp3");
         let tag_opt = if stem != "musica" { Some(stem) } else { None };
-        if !converter_para_mp3(&bruto, &mp3_tmp, tag_opt, bitrate).await {
-            return Ok(None);
-        }
+        converter_para_mp3(&bruto, &mp3_tmp, tag_opt, bitrate, cancel).await?;
         // Libera imediatamente o arquivo bruto do SSD antes de mover o MP3 final
         let _ = tokio::fs::remove_file(&bruto).await;
         mp3_tmp
@@ -1431,6 +2102,23 @@ pub async fn baixar_mp4_universal(
     on_progress: Option<&ProgressFn>,
     cancel: &AtomicBool,
 ) -> Result<Option<PathBuf>, DownloadError> {
+    let url_low = url.to_ascii_lowercase();
+    if url_low.contains("soundcloud.com") {
+        return Err(DownloadError::Failed(
+            "SoundCloud é uma plataforma somente de áudio — selecione o modo MP3 para baixar este link.".to_string(),
+        ));
+    }
+    if url_low.contains("tiktok.com") && url_low.contains("/photo/") {
+        return Err(DownloadError::Failed(
+            "Este link do TikTok é um carrossel de fotos e não contém vídeo para download em MP4.".to_string(),
+        ));
+    }
+    if url_low.contains("kwai.com") {
+        return Err(DownloadError::Failed(
+            "Kwai ainda nao e suportado pelo motor de download automatico. Use a aba Explorar para abrir o link.".to_string(),
+        ));
+    }
+
     tokio::fs::create_dir_all(pasta)
         .await
         .map_err(|e| DownloadError::Failed(e.to_string()))?;
@@ -1483,7 +2171,9 @@ pub async fn baixar_mp4_universal(
     }
 
     let Some(bruto) = find_downloaded_file(&tmp_dir, "raw.") else {
-        return Ok(None);
+        return Err(DownloadError::Failed(
+            "Nenhum arquivo de vídeo válido foi baixado (arquivo ausente, inválido ou menor que 1 KB)".to_string(),
+        ));
     };
 
     let raw_title = if !nome_override.trim().is_empty() {
@@ -1504,8 +2194,11 @@ pub async fn baixar_mp4_universal(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (vcodec, acodec, height) = inspecionar_codecs(&bruto).await;
-    let tier = select_mp4_tier(&ext, &vcodec, &acodec, height);
+    let tier = match inspecionar_codecs(&bruto).await {
+        Some((vcodec, acodec, height)) => select_mp4_tier(&ext, &vcodec, &acodec, height),
+        // Fallback seguro: tenta remux/cópia de vídeo em vez de forçar transcode pesado na GPU
+        None => Mp4Tier::Tier2AudioOnlyAac,
+    };
 
     if tier == Mp4Tier::Tier1ZeroCopy {
         move_file_atomic(&bruto, &final_path)
@@ -1584,27 +2277,16 @@ pub async fn baixar_mp4_universal(
         }
     }
 
-    let ok = run_ffmpeg_serialized(&cmd_args).await
-        && tokio::fs::metadata(&convertido)
-            .await
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
+    run_ffmpeg_serialized(&cmd_args, cancel).await?;
 
-    if !ok {
-        warn!("Conversão universal falhou, tentando copiar vídeo original.");
-        let fallback_ext = if ext.is_empty() { "mp4" } else { &ext };
-        let fallback_dst = unique_output_path(pasta, stem, fallback_ext);
-        move_file_atomic(&bruto, &fallback_dst)
-            .await
-            .map_err(|e| DownloadError::Failed(e.to_string()))?;
-        if let Some(cb) = on_progress {
-            let fname = fallback_dst
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("video.mp4");
-            cb(1.0, format!("Salvo: {fname}"));
-        }
-        return Ok(Some(fallback_dst));
+    let convertido_size = tokio::fs::metadata(&convertido)
+        .await
+        .map(|m| if m.is_file() { m.len() } else { 0 })
+        .unwrap_or(0);
+    if convertido_size < MIN_MEDIA_BYTES {
+        return Err(DownloadError::Failed(format!(
+            "Arquivo MP4 convertido é inválido ou pequeno demais ({convertido_size} bytes)"
+        )));
     }
 
     // Libera imediatamente o arquivo bruto do SSD após conversão bem-sucedida
@@ -1948,20 +2630,42 @@ async fn via_agy(
         let _ = stdin.shutdown().await;
     }
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
     let wait_res = tokio::select! {
-        res = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output()) => res,
+        res = tokio::time::timeout(Duration::from_secs(35), child.wait()) => res,
         _ = async {
             while !cancel.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         } => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             return None;
         }
     };
 
     match wait_res {
-        Ok(Ok(output)) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(Ok(status)) if status.success() => {
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
             let extracted = extrair_texto_resposta_agy(&stdout);
             if let Some(termo) = limpar_resposta_agy(&extracted) {
                 info!("[IA: agy] Música identificada: {termo}");
@@ -1970,21 +2674,55 @@ async fn via_agy(
             info!("[IA: agy] Retornou DESCONHECIDO.");
             None
         }
-        Ok(Ok(output)) => {
-            let err = String::from_utf8_lossy(&output.stderr);
+        Ok(Ok(status)) => {
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let err = String::from_utf8_lossy(&stderr_bytes);
             let cut: String = err.chars().take(180).collect();
-            warn!("[IA: agy] Encerrou com status {:?}: {cut}", output.status.code());
+            warn!("[IA: agy] Encerrou com status {:?}: {cut}", status.code());
             None
         }
         Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             warn!("[IA: agy] Erro de I/O: {e}");
             None
         }
         Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             warn!("[IA: agy] Tempo esgotado (35s) aguardando resposta.");
             None
         }
     }
+}
+
+fn eh_segmento_metricas_facebook(seg: &str) -> bool {
+    let low = seg.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    let has_digit = low.chars().any(|c| c.is_ascii_digit());
+    let has_metric_word = [
+        "views",
+        "view",
+        "visualiza",
+        "reactions",
+        "reaction",
+        "reaç",
+        "reac",
+        "shares",
+        "share",
+        "compartilha",
+        "comments",
+        "comment",
+        "coment",
+        "curtida",
+        "likes",
+        "like",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    has_digit && has_metric_word
 }
 
 pub fn via_heuristica_legenda(titulo: &str, descricao: &str) -> Option<String> {
@@ -1994,7 +2732,31 @@ pub fn via_heuristica_legenda(titulo: &str, descricao: &str) -> Option<String> {
         if trimmed.is_empty() || url_utils::eh_titulo_generico_plataforma(trimmed) {
             continue;
         }
-        let normalized_dash = trimmed
+        // Títulos do Facebook geralmente vêm como:
+        // "147K views · 3.2K reactions | Musica - Artista | Nome da Página"
+        let linha_sem_metricas = if trimmed.contains('|') {
+            let parts: Vec<&str> = trimmed
+                .split('|')
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !eh_segmento_metricas_facebook(p))
+                .collect();
+            if let Some(best) = parts.iter().find(|p| {
+                p.contains(" - ") || p.contains(" — ") || p.contains(" – ")
+            }) {
+                (*best).to_string()
+            } else if !parts.is_empty() {
+                parts[0].to_string()
+            } else {
+                continue;
+            }
+        } else {
+            if eh_segmento_metricas_facebook(trimmed) {
+                continue;
+            }
+            trimmed.to_string()
+        };
+
+        let normalized_dash = linha_sem_metricas
             .replace('—', " - ")
             .replace('–', " - ")
             .replace(" | ", " - ");
@@ -2016,7 +2778,10 @@ pub fn via_heuristica_legenda(titulo: &str, descricao: &str) -> Option<String> {
             .collect();
         let limpa = url_utils::limpar_titulo_midia(&cleaned_tokens.join(" "), true);
         let len = limpa.chars().count();
-        if (6..=80).contains(&len) && !url_utils::eh_titulo_generico_plataforma(&limpa) {
+        if (6..=80).contains(&len)
+            && !url_utils::eh_titulo_generico_plataforma(&limpa)
+            && !eh_segmento_metricas_facebook(&limpa)
+        {
             info!("[Fallback: Legenda] Termo extraído: {limpa}");
             return Some(limpa);
         }
@@ -2199,16 +2964,15 @@ async fn identificar_musica_nao_youtube(
     cookies: &CookieSource,
     env: &EnvConfig,
     opts: &DownloadOptions,
+    on_progress: Option<&ProgressFn>,
     cancel: &AtomicBool,
 ) -> IdentificacaoMidia {
     if let Some(cached) = title_cache().lock().await.get(url).cloned() {
-        if cached.is_some() {
-            debug!("[Cache RAM] Música reaproveitada para {url}");
-            return IdentificacaoMidia {
-                musica: cached,
-                titulo_fallback: None,
-            };
-        }
+        debug!("[Cache RAM] Resultado reaproveitado para {url}");
+        return IdentificacaoMidia {
+            musica: cached,
+            titulo_fallback: None,
+        };
     }
     if let Some(ref db) = opts.db {
         if let Some((musica, titulo_fallback)) = db.get_cached_title(url) {
@@ -2230,22 +2994,27 @@ async fn identificar_musica_nao_youtube(
     let identified = if let Some(m) = musica_meta {
         info!("[Metadados] Música encontrada: {m}");
         Some(m)
-    } else if let Some(termo) = via_agy(
-        env,
-        opts.agy_model.as_deref(),
-        &titulo,
-        &descricao,
-        track_parcial.as_deref(),
-        cancel,
-    )
-    .await
-    {
-        Some(termo)
-    } else if let Some(tp) = track_parcial {
-        info!("[Metadados parciais] Usando nome da faixa: {tp}");
-        Some(tp)
     } else {
-        via_heuristica_legenda(&titulo, &descricao)
+        if let Some(cb) = on_progress {
+            cb(0.18, "Identificando música via agy...".to_string());
+        }
+        if let Some(termo) = via_agy(
+            env,
+            opts.agy_model.as_deref(),
+            &titulo,
+            &descricao,
+            track_parcial.as_deref(),
+            cancel,
+        )
+        .await
+        {
+            Some(termo)
+        } else if let Some(tp) = track_parcial {
+            info!("[Metadados parciais] Usando nome da faixa: {tp}");
+            Some(tp)
+        } else {
+            via_heuristica_legenda(&titulo, &descricao)
+        }
     };
 
     {
@@ -2305,9 +3074,17 @@ pub async fn processar_link(
             (String::new(), false)
         } else {
             if let Some(ref cb) = on_progress {
-                cb(0.06, "Obtendo título/música...".to_string());
+                cb(0.06, "Obtendo metadados...".to_string());
             }
-            let ident = identificar_musica_nao_youtube(&url_resolvida, cookies, env, opts, &cancel).await;
+            let ident = identificar_musica_nao_youtube(
+                &url_resolvida,
+                cookies,
+                env,
+                opts,
+                on_progress.as_ref(),
+                &cancel,
+            )
+            .await;
             if let Some(m) = ident.musica {
                 (m, true)
             } else {
@@ -2343,9 +3120,17 @@ pub async fn processar_link(
     } else {
         info!("[{cliente}] Analisando vídeo/reel: {url_resolvida}");
         if let Some(ref cb) = on_progress {
-            cb(0.10, "Identificando música via agy...".to_string());
+            cb(0.10, "Obtendo metadados...".to_string());
         }
-        let ident = identificar_musica_nao_youtube(&url_resolvida, cookies, env, opts, &cancel).await;
+        let ident = identificar_musica_nao_youtube(
+            &url_resolvida,
+            cookies,
+            env,
+            opts,
+            on_progress.as_ref(),
+            &cancel,
+        )
+        .await;
         if cancel.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
         }
@@ -2354,7 +3139,7 @@ pub async fn processar_link(
             if let Some(ref cb) = on_progress {
                 cb(0.35, format!("Identificada: {t}"));
             }
-            baixar_mp3_youtube(
+            let yt_res = baixar_mp3_youtube(
                 &t,
                 pasta,
                 base_dir,
@@ -2363,7 +3148,28 @@ pub async fn processar_link(
                 on_progress.as_ref(),
                 &cancel,
             )
-            .await
+            .await;
+            match yt_res {
+                Ok(None) if fallback_direct_audio && !cancel.load(Ordering::Relaxed) => {
+                    info!("[{cliente}] Não encontrada no YouTube ('{t}'); extraindo áudio direto do vídeo...");
+                    if let Some(ref cb) = on_progress {
+                        cb(0.35, "Não achou no YouTube — extraindo áudio direto...".to_string());
+                    }
+                    let fallback_name = ident.titulo_fallback.as_deref().unwrap_or(&t);
+                    baixar_mp3(
+                        &url_resolvida,
+                        pasta,
+                        fallback_name,
+                        base_dir,
+                        cookies,
+                        &opts.mp3_bitrate,
+                        on_progress.as_ref(),
+                        &cancel,
+                    )
+                    .await
+                }
+                other => other,
+            }
         } else if fallback_direct_audio {
             info!("[{cliente}] Música não identificada; extraindo áudio direto do vídeo...");
             if let Some(ref cb) = on_progress {
@@ -2429,8 +3235,8 @@ mod tests {
 
         let yt_with_cookies = montar_tentativas_ytdlp(true, true);
         assert!(yt_with_cookies.len() >= 7);
-        assert!(!yt_with_cookies[0].use_cookies);
-        assert!(yt_with_cookies[1].use_cookies);
+        assert!(yt_with_cookies[0].use_cookies);
+        assert!(!yt_with_cookies[1].use_cookies);
         assert_eq!(yt_with_cookies[2].player_client, Some("tv,web_safari,web"));
         assert!(yt_with_cookies[2].use_cookies);
         assert!(yt_with_cookies.iter().any(|a| !a.use_cookies && a.player_client == Some("tv,web_safari,web")));
@@ -2439,7 +3245,11 @@ mod tests {
         let ig_no_cookies = montar_tentativas_ytdlp(false, false);
         assert_eq!(ig_no_cookies.len(), 1);
         let ig_with_cookies = montar_tentativas_ytdlp(false, true);
-        assert_eq!(ig_with_cookies.len(), 3);
+        assert_eq!(ig_with_cookies.len(), 4);
+        assert!(!ig_with_cookies[0].use_cookies);
+        assert!(ig_with_cookies[1].use_cookies);
+        assert!(ig_with_cookies[2].use_cookies && ig_with_cookies[2].format_override == Some("best"));
+        assert!(!ig_with_cookies[3].use_cookies && ig_with_cookies[3].format_override == Some("best"));
     }
 
     #[test]
@@ -2479,6 +3289,8 @@ mod tests {
     fn test_traduzir_erro_e_retry_flags() {
         assert!(precisa_retry_auth("HTTP Error 403: Forbidden"));
         assert!(precisa_retry_auth("Sign in to confirm you're not a bot"));
+        assert!(precisa_retry_auth("Sign in to confirm you\u{2019}re not a bot"));
+        assert!(precisa_retry_extracao("ERROR: [youtube] PtxMOL7R8oc: Sign in to confirm you\u{2019}re not a bot"));
         assert!(!precisa_retry_auth("File not found"));
 
         assert!(traduzir_erro("HTTP Error 429: Too Many Requests").contains("429"));
@@ -2486,9 +3298,156 @@ mod tests {
         assert!(traduzir_erro("ERROR: [youtube] 6v8iaDNgP6E: Requested format is not available").contains("Formato indisponível"));
         assert!(precisa_retry_extracao("Requested format is not available"));
         assert!(precisa_retry_extracao("SABR-only streaming experiment"));
+        assert_eq!(
+            via_heuristica_legenda(
+                "147K views · 3.2K reactions | You Are My Light - Caelan Reeve 🤍🕊️ | Caelan ReeveMusic",
+                ""
+            )
+            .as_deref(),
+            Some("You Are My Light - Caelan Reeve")
+        );
+        assert_eq!(
+            via_heuristica_legenda("9.6K reactions · 1.2K shares | Musica | Alexsandra Onofre", ""),
+            None
+        );
         assert!(erro_elegivel_update_ytdlp("Requested format is not available"));
+        assert!(erro_elegivel_update_ytdlp("Sign in to confirm you're not a bot"));
+        assert!(erro_elegivel_update_ytdlp("Sign in to confirm you\u{2019}re not a bot"));
         assert!(!erro_elegivel_update_ytdlp("Video is private"));
         assert!(!erro_elegivel_update_ytdlp("HTTP Error 429: Too Many Requests"));
+        assert!(!erro_elegivel_update_ytdlp("ERROR: [facebook] 123: No video found."));
+        assert!(!erro_elegivel_update_ytdlp("ERROR: [facebook] 123: No video could be found in this webpage"));
+        assert!(!erro_elegivel_update_ytdlp("Sign in to confirm your age. This video may be inappropriate"));
+        assert!(!erro_elegivel_update_ytdlp("This video only works when logged-in"));
+        assert!(traduzir_erro("ERROR: [facebook] 123: No video found.").contains("Nenhum vídeo encontrado"));
+        assert!(traduzir_erro("ERROR: [facebook] 123: No video could be found in this webpage").contains("Nenhum vídeo encontrado"));
+
+        // "page" contém "age" mas NÃO deve virar erro de restrição de idade
+        assert!(!traduzir_erro("HTTP Error 404 on page").to_ascii_lowercase().contains("idade"));
+        assert!(!precisa_retry_auth("HTTP Error 404 on page"));
+
+        // "confirm your age" deve ter prioridade sobre "sign in"
+        let age_msg = traduzir_erro("Sign in to confirm your age. This video may be inappropriate");
+        assert!(age_msg.to_ascii_lowercase().contains("idade"), "got: {age_msg}");
+
+        // Instagram empty media response e Vimeo logged-in
+        assert!(traduzir_erro("Instagram sent an empty media response").to_ascii_lowercase().contains("instagram"));
+        assert!(traduzir_erro("This video only works when logged-in").to_ascii_lowercase().contains("vimeo"));
+
+        // Formato indisponível sem citar apenas YouTube
+        let fmt_msg = traduzir_erro("Requested format is not available");
+        assert!(!fmt_msg.contains("YouTube"), "got: {fmt_msg}");
+
+        // EXTRACTION_RETRY_FLAGS não deve conter "no video"
+        assert!(!precisa_retry_extracao("No video could be found in this webpage"));
+        assert!(!precisa_retry_extracao("There is no video in this post"));
+    }
+
+    #[test]
+    fn test_find_downloaded_file_strict() {
+        let dir = std::env::temp_dir().join(format!("lanapp_test_find_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let unknown = dir.join("dl.unknown_video");
+        std::fs::write(&unknown, vec![0u8; 4096]).unwrap();
+        assert_eq!(find_downloaded_file(&dir, "dl."), None);
+        let _ = std::fs::remove_file(&unknown);
+
+        let tiny_mp4 = dir.join("dl.mp4");
+        std::fs::write(&tiny_mp4, vec![0u8; 56]).unwrap();
+        assert_eq!(find_downloaded_file(&dir, "dl."), None);
+        let _ = std::fs::remove_file(&tiny_mp4);
+
+        let part_file = dir.join("dl.part");
+        std::fs::write(&part_file, vec![0u8; 4096]).unwrap();
+        assert_eq!(find_downloaded_file(&dir, "dl."), None);
+        let _ = std::fs::remove_file(&part_file);
+
+        let valid_mp3 = dir.join("dl.mp3");
+        std::fs::write(&valid_mp3, vec![0u8; 2048]).unwrap();
+        assert_eq!(find_downloaded_file(&dir, "dl."), Some(valid_mp3.clone()));
+        let _ = std::fs::remove_file(&valid_mp3);
+
+        let valid_mp4 = dir.join("dl.mp4");
+        std::fs::write(&valid_mp4, vec![0u8; 1024]).unwrap();
+        assert_eq!(find_downloaded_file(&dir, "dl."), Some(valid_mp4));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_diagnosticar_sessoes_cookies() {
+        let dir = std::env::temp_dir().join(format!("lanapp_test_cookies_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Sem cookies.txt
+        let empty = diagnosticar_sessoes_cookies(&dir);
+        assert!(empty.iter().all(|s| s.status == "sem_sessao"));
+
+        // Com cookies sintéticos (sem valores reais)
+        let future = 4_102_444_800i64; // ano 2100
+        let past = 1_577_836_800i64;   // ano 2020
+        let sample = format!(
+            "# Netscape HTTP Cookie File\n\
+             .youtube.com\tTRUE\t/\tTRUE\t{future}\tSID\tSECRET_YT_VAL\n\
+             .instagram.com\tTRUE\t/\tTRUE\t{future}\tcsrftoken\tANON_IG_VAL\n\
+             .facebook.com\tTRUE\t/\tTRUE\t{future}\tc_user\t123456\n\
+             .facebook.com\tTRUE\t/\tTRUE\t{future}\txs\tSECRET_FB_XS\n\
+             .tiktok.com\tTRUE\t/\tTRUE\t{past}\tsessionid\tEXPIRED_TT_VAL\n\
+             .vimeo.com\tTRUE\t/\tTRUE\t0\tvuid\tSECRET_VIMEO_VAL\n"
+        );
+        std::fs::write(dir.join("cookies.txt"), sample).unwrap();
+
+        let status = diagnosticar_sessoes_cookies(&dir);
+        let find = |p: &str| status.iter().find(|s| s.plataforma == p).unwrap();
+
+        assert_eq!(find("YouTube").status, "ok");
+        assert_eq!(find("Instagram").status, "anonimo");
+        assert_eq!(find("Facebook").status, "ok");
+        assert_eq!(find("TikTok").status, "expirada");
+        assert_eq!(find("X").status, "sem_sessao");
+        assert_eq!(find("Vimeo").status, "ok");
+
+        // Nenhum valor de cookie pode vazar em detalhe
+        for s in &status {
+            assert!(!s.detalhe.contains("SECRET_"));
+            assert!(!s.detalhe.contains("ANON_"));
+            assert!(!s.detalhe.contains("EXPIRED_"));
+        }
+
+        // Invalidação reativa em memória
+        marcar_sessao_invalidada("Vimeo");
+        let after = diagnosticar_sessoes_cookies(&dir);
+        assert_eq!(
+            after.iter().find(|s| s.plataforma == "Vimeo").unwrap().status,
+            "expirada"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fallback_urls() {
+        assert_eq!(
+            instagram_embed_fallback_url("https://www.instagram.com/reel/ABC123/?igsh=foo"),
+            Some("https://www.instagram.com/p/ABC123/embed/".to_string())
+        );
+        assert_eq!(
+            instagram_embed_fallback_url("https://www.instagram.com/p/XYZ789/"),
+            Some("https://www.instagram.com/p/XYZ789/embed/".to_string())
+        );
+        assert_eq!(
+            instagram_embed_fallback_url("https://www.instagram.com/p/XYZ789/embed/"),
+            None
+        );
+        assert_eq!(
+            facebook_mobile_fallback_url("https://www.facebook.com/watch/?v=123"),
+            Some("https://m.facebook.com/watch/?v=123".to_string())
+        );
+        assert_eq!(
+            facebook_mobile_fallback_url("https://m.facebook.com/watch/?v=123"),
+            None
+        );
     }
 
     #[test]

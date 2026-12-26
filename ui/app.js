@@ -28,8 +28,15 @@
     views: {
       url: document.getElementById("view-url"),
       downloads: document.getElementById("view-downloads"),
+      explore: document.getElementById("view-explore"),
       config: document.getElementById("view-config"),
     },
+    exploreTabs: document.getElementById("exploreTabs"),
+    exploreOmnibox: document.getElementById("exploreOmnibox"),
+    exploreDest: document.getElementById("exploreDest"),
+    exploreViewport: document.getElementById("exploreViewport"),
+    btnExpPlaylist: document.getElementById("btnExpPlaylist"),
+    cookieSessions: document.getElementById("cookieSessions"),
     dlBadge: document.getElementById("dlBadge"),
     dlList: document.getElementById("dlList"),
     dlEmpty: document.getElementById("dlEmpty"),
@@ -78,6 +85,123 @@
     els.navIndicator.style.transform = `translateX(${tabBtn.offsetLeft - 4}px)`;
   }
 
+  let activeExploreTabId = null;
+
+  function isPlaylistUrl(urlStr) {
+    const u = (urlStr || "").toLowerCase();
+    return u.includes("list=") || u.includes("/playlist") || u.includes("/sets/") || /youtube\.com\/@[^/]+\/videos/.test(u);
+  }
+
+  function sendExploreViewport() {
+    if (state.tab !== "explore" || !els.exploreViewport) return;
+    const api = window.pywebview && window.pywebview.api;
+    if (!api || typeof api.browser_set_viewport !== "function") return;
+    const rect = els.exploreViewport.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    api.browser_set_viewport(rect.left, rect.top, rect.width, rect.height);
+  }
+
+  function renderBrowserTabs(tabs) {
+    if (!els.exploreTabs || !Array.isArray(tabs)) return;
+    els.exploreTabs.replaceChildren();
+    let activeTab = null;
+
+    tabs.forEach((t) => {
+      if (t.active) activeTab = t;
+      const tabEl = document.createElement("div");
+      tabEl.className = "exp-tab" + (t.active ? " active" : "");
+      tabEl.title = t.title || t.url || "Início";
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "exp-tab-title";
+      titleEl.textContent = t.title || (t.is_home ? "Início" : "Nova aba");
+      tabEl.appendChild(titleEl);
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "exp-tab-close";
+      closeBtn.textContent = "×";
+      closeBtn.title = "Fechar aba (Ctrl+W)";
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (window.pywebview && window.pywebview.api) {
+          window.pywebview.api.browser_tab_close(t.id);
+        }
+      });
+      tabEl.appendChild(closeBtn);
+
+      tabEl.addEventListener("click", () => {
+        if (window.pywebview && window.pywebview.api) {
+          window.pywebview.api.browser_tab_switch(t.id);
+        }
+      });
+      els.exploreTabs.appendChild(tabEl);
+    });
+
+    activeExploreTabId = activeTab ? activeTab.id : null;
+    if (activeTab) {
+      const curUrl = activeTab.is_home ? "" : (activeTab.url || "");
+      if (els.exploreOmnibox && document.activeElement !== els.exploreOmnibox) {
+        els.exploreOmnibox.value = curUrl;
+      }
+      if (els.btnExpPlaylist) {
+        els.btnExpPlaylist.style.display = isPlaylistUrl(curUrl) ? "inline-flex" : "none";
+      }
+    }
+  }
+
+  function focusOmnibox() {
+    if (!els.exploreOmnibox) return;
+    if (state.tab !== "explore") switchTab("explore");
+    setTimeout(() => {
+      els.exploreOmnibox.focus();
+      els.exploreOmnibox.select();
+    }, 10);
+  }
+
+  function triggerBrowserDownload(formato, isPlaylist) {
+    const api = window.pywebview && window.pywebview.api;
+    if (!api) return;
+    const cliente = els.exploreDest ? els.exploreDest.value : "";
+    api.browser_download(formato, cliente, Boolean(isPlaylist), 0);
+  }
+
+  async function refreshCookieSessions() {
+    if (!els.cookieSessions || !window.pywebview || !window.pywebview.api) return;
+    if (typeof window.pywebview.api.get_cookie_sessions !== "function") return;
+    try {
+      const list = await window.pywebview.api.get_cookie_sessions();
+      els.cookieSessions.replaceChildren();
+      if (!Array.isArray(list) || list.length === 0) return;
+
+      const labelMap = {
+        youtube: "YT",
+        instagram: "IG",
+        facebook: "FB",
+        tiktok: "TT",
+        soundcloud: "SC",
+      };
+      list.forEach((s) => {
+        const b = document.createElement("span");
+        const st = String(s.status || "").toLowerCase();
+        let cls = "sess-badge";
+        if (st.includes("ok") || st.includes("ativ") || st.includes("valid") || st.includes("logad")) {
+          cls += " ok";
+        } else if (st.includes("expir") || st.includes("inativ") || st.includes("erro")) {
+          cls += " err";
+        } else if (st.includes("parci") || st.includes("avis") || st.includes("alert")) {
+          cls += " warn";
+        }
+        b.className = cls;
+        const key = String(s.plataforma || "").toLowerCase();
+        const short = labelMap[key] || String(s.plataforma || "?").toUpperCase();
+        b.textContent = `${short}: ${s.status}`;
+        b.title = s.detalhe || `${s.plataforma}: ${s.status}`;
+        els.cookieSessions.appendChild(b);
+      });
+    } catch (_) {}
+  }
+
   function switchTab(name) {
     state.tab = name;
     els.tabs.forEach((btn) => {
@@ -86,8 +210,20 @@
       if (active) moveNavIndicator(btn);
     });
     Object.entries(els.views).forEach(([k, v]) => {
-      v.classList.toggle("active", k === name);
+      if (v) v.classList.toggle("active", k === name);
     });
+    const api = window.pywebview && window.pywebview.api;
+    if (api && typeof api.main_tab_changed === "function") {
+      api.main_tab_changed(name);
+    }
+    if (name === "explore") {
+      requestAnimationFrame(() => {
+        sendExploreViewport();
+        setTimeout(sendExploreViewport, 60);
+      });
+      refreshCookieSessions();
+      refreshExploreDestinations();
+    }
   }
 
   function applyConfigToUI(cfg) {
@@ -429,10 +565,104 @@
     onQueueState: (s) => applyQueueState(s && s.paused),
     onConfig: applyConfigToUI,
     onToast: showToast,
+    switchTab,
+    onBrowserTabs: renderBrowserTabs,
+    focusOmnibox,
+    shortcutDownload: (fmt) => triggerBrowserDownload(fmt || "MP3", false),
+    refreshCookieSessions,
   };
 
   els.tabs.forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
-  window.addEventListener("resize", () => moveNavIndicator(document.querySelector(".seg-tab.active")));
+  window.addEventListener("resize", () => {
+    moveNavIndicator(document.querySelector(".seg-tab.active"));
+    sendExploreViewport();
+  });
+
+  if (els.exploreViewport && typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => sendExploreViewport());
+    ro.observe(els.exploreViewport);
+  }
+
+  document.getElementById("btnTabNew").addEventListener("click", () => {
+    if (window.pywebview && window.pywebview.api) window.pywebview.api.browser_tab_new();
+  });
+  document.getElementById("btnNavBack").addEventListener("click", () => {
+    if (window.pywebview && window.pywebview.api) window.pywebview.api.browser_back();
+  });
+  document.getElementById("btnNavForward").addEventListener("click", () => {
+    if (window.pywebview && window.pywebview.api) window.pywebview.api.browser_forward();
+  });
+  document.getElementById("btnNavReload").addEventListener("click", () => {
+    if (window.pywebview && window.pywebview.api) window.pywebview.api.browser_reload();
+  });
+  document.getElementById("btnNavHome").addEventListener("click", () => {
+    if (window.pywebview && window.pywebview.api) window.pywebview.api.browser_home();
+  });
+  if (els.exploreOmnibox) {
+    els.exploreOmnibox.addEventListener("focus", () => els.exploreOmnibox.select());
+    els.exploreOmnibox.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const val = els.exploreOmnibox.value.trim();
+        if (window.pywebview && window.pywebview.api) {
+          window.pywebview.api.browser_navigate(val);
+        }
+        els.exploreOmnibox.blur();
+      } else if (e.key === "Escape") {
+        els.exploreOmnibox.blur();
+      }
+    });
+  }
+  if (els.exploreDest) {
+    els.exploreDest.addEventListener("focus", refreshExploreDestinations);
+  }
+  document.getElementById("btnExpMp3").addEventListener("click", () => triggerBrowserDownload("MP3", false));
+  document.getElementById("btnExpMp4").addEventListener("click", () => triggerBrowserDownload("MP4", false));
+  if (els.btnExpPlaylist) {
+    els.btnExpPlaylist.addEventListener("click", () => triggerBrowserDownload("MP3", true));
+  }
+  document.getElementById("btnExpCookies").addEventListener("click", () => {
+    if (window.pywebview && window.pywebview.api) {
+      window.pywebview.api.browser_sync_cookies();
+    }
+  });
+
+  // Atalhos espelhados na UI principal quando na aba Explorar
+  window.addEventListener("keydown", (e) => {
+    if (state.tab !== "explore") return;
+    const api = window.pywebview && window.pywebview.api;
+    if (!api) return;
+    const k = (e.key || "").toLowerCase();
+    const activeEl = document.activeElement;
+    const inEditable = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable);
+
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && k === "l") {
+      e.preventDefault();
+      focusOmnibox();
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === "t") {
+      e.preventDefault();
+      api.browser_tab_new();
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === "w") {
+      e.preventDefault();
+      if (activeExploreTabId != null) api.browser_tab_close(activeExploreTabId);
+    } else if (e.ctrlKey && !e.altKey && e.key === "Tab") {
+      e.preventDefault();
+      api.browser_tab_cycle(e.shiftKey ? -1 : 1);
+    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === "m") {
+      e.preventDefault();
+      triggerBrowserDownload("MP3", false);
+    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === "v") {
+      if (inEditable) return;
+      e.preventDefault();
+      triggerBrowserDownload("MP4", false);
+    } else if (e.altKey && !e.ctrlKey && e.key === "ArrowLeft") {
+      e.preventDefault();
+      api.browser_back();
+    } else if (e.altKey && !e.ctrlKey && e.key === "ArrowRight") {
+      e.preventDefault();
+      api.browser_forward();
+    }
+  });
 
   document.querySelectorAll("#fmtControl .seg-opt").forEach((b) => {
     b.addEventListener("click", () => {
@@ -448,11 +678,6 @@
     if (window.pywebview && window.pywebview.api) {
       window.pywebview.api.update_config({ theme: next });
     }
-  });
-
-  document.getElementById("btnExplore").addEventListener("click", async () => {
-    await window.pywebview.api.open_explore();
-    showToast("Abrindo navegador Explorar...");
   });
 
   document.getElementById("btnQuickDir").addEventListener("click", () => window.pywebview.api.open_quick_dir());
@@ -547,6 +772,26 @@
     window.pywebview.api.update_config({ agy_model: els.cfgAgyModel.value.trim() });
     showToast("Modelo agy atualizado!");
   });
+
+  async function refreshExploreDestinations() {
+    if (!els.exploreDest || !window.pywebview || !window.pywebview.api) return;
+    try {
+      const prev = els.exploreDest.value;
+      const list = await window.pywebview.api.get_clients();
+      els.exploreDest.replaceChildren();
+      const quick = document.createElement("option");
+      quick.value = "";
+      quick.textContent = "Rápidos";
+      els.exploreDest.appendChild(quick);
+      (list || []).forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c;
+        opt.textContent = c;
+        els.exploreDest.appendChild(opt);
+      });
+      els.exploreDest.value = prev;
+    } catch (_) {}
+  }
 
   async function refreshClientsList() {
     if (!els.clientsList || !window.pywebview || !window.pywebview.api) return;

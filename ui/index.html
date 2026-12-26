@@ -35,6 +35,10 @@
           <span>Downloads</span>
           <span class="badge-count" id="dlBadge">0</span>
         </button>
+        <button class="seg-tab" data-tab="explore" role="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+          <span>Explorar</span>
+        </button>
         <button class="seg-tab" data-tab="config" role="tab">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Ajustes</span>
@@ -42,10 +46,6 @@
       </nav>
 
       <div class="top-actions">
-        <button class="pill-btn accent-soft" id="btnExplore" title="Abrir navegador integrado">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
-          <span>Explorar</span>
-        </button>
         <button class="pill-btn" id="btnQuickDir" title="Abrir pasta Downloads Rápidos">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           <span>Rápidos</span>
@@ -150,6 +150,36 @@
               <p>Copie qualquer link (Ctrl+C), use o Explorar ou cole na aba URL.</p>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- View: Explore (Integrated Tabbed Browser) -->
+      <section class="view" id="view-explore">
+        <div class="glass-card explore-card">
+          <div class="explore-tabstrip">
+            <div class="explore-tabs" id="exploreTabs"></div>
+            <button type="button" class="exp-tab-new" id="btnTabNew" title="Nova aba (Ctrl+T)">+</button>
+          </div>
+          <div class="explore-toolbar">
+            <div class="exp-nav-btns">
+              <button type="button" class="exp-icon-btn" id="btnNavBack" title="Voltar (Alt+←)">‹</button>
+              <button type="button" class="exp-icon-btn" id="btnNavForward" title="Avançar (Alt+→)">›</button>
+              <button type="button" class="exp-icon-btn" id="btnNavReload" title="Recarregar">↻</button>
+              <button type="button" class="exp-pill-btn" id="btnNavHome" title="Página inicial">Início</button>
+            </div>
+            <input type="text" id="exploreOmnibox" class="explore-omnibox" placeholder="Pesquise no YouTube ou digite uma URL (Ctrl+L)" autocomplete="off">
+            <select id="exploreDest" class="explore-dest" title="Pasta de destino">
+              <option value="">Rápidos</option>
+            </select>
+            <div class="exp-dl-btns">
+              <button type="button" class="exp-pill-btn mp3" id="btnExpMp3" title="Baixar MP3 (Ctrl+Shift+M)">MP3</button>
+              <button type="button" class="exp-pill-btn mp4" id="btnExpMp4" title="Baixar MP4 (Ctrl+Shift+V)">MP4</button>
+              <button type="button" class="exp-pill-btn pl" id="btnExpPlaylist" title="Baixar Playlist detectada" style="display:none;">Playlist</button>
+              <button type="button" class="exp-pill-btn" id="btnExpCookies" title="Sincronizar cookies agora">Cookies</button>
+            </div>
+          </div>
+          <div class="explore-sessions" id="cookieSessions"></div>
+          <div class="explore-viewport" id="exploreViewport"></div>
         </div>
       </section>
 

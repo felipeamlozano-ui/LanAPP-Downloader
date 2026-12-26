@@ -1,15 +1,48 @@
 use std::path::Path;
 
-use serde::Deserialize;
-use tao::dpi::LogicalSize;
-use tao::event_loop::EventLoopWindowTarget;
-use tao::window::{Window, WindowBuilder};
-use wry::{WebContext, WebView, WebViewBuilder};
+use serde::{Deserialize, Serialize};
+use tao::window::Window;
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-pub struct BrowserWindow {
-    pub window: Window,
+pub struct BrowserTab {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
     pub webview: WebView,
-    _context: WebContext,
+    pub is_home: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserTabInfo {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub is_home: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawCookie {
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub name: String,
+    pub value: String,
+}
+
+/// Gerenciador de abas do navegador integrado (WebView2 child HWNDs).
+///
+/// **Ordem de drop obrigatória**: `tabs` DEVE ser declarado ANTES de `context`
+/// para que todos os `WebView` filhos sejam destruídos antes do `WebContext`
+/// compartilhado (`browser_profile`).
+pub struct BrowserManager {
+    pub tabs: Vec<BrowserTab>,
+    context: WebContext,
+    active_tab_id: Option<u64>,
+    next_tab_id: u64,
+    viewport: Rect,
+    visible: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,107 +67,521 @@ pub enum BrowserIpcCommand {
         #[serde(default)]
         cliente: String,
     },
+    #[serde(rename = "url_changed")]
+    UrlChanged { url: String },
+    #[serde(rename = "focus_omnibox")]
+    FocusOmnibox,
+    #[serde(rename = "new_tab")]
+    NewTab,
+    #[serde(rename = "close_tab")]
+    CloseTab,
+    #[serde(rename = "next_tab")]
+    NextTab,
+    #[serde(rename = "prev_tab")]
+    PrevTab,
+    #[serde(rename = "shortcut_download")]
+    ShortcutDownload { formato: String },
 }
 
-pub fn create_browser_window<E: 'static, F>(
-    event_loop: &EventLoopWindowTarget<E>,
-    base_dir: &Path,
-    initial_url: Option<&str>,
-    theme: &str,
-    on_ipc: F,
-) -> anyhow::Result<BrowserWindow>
-where
-    F: Fn(BrowserIpcCommand) + Send + Sync + 'static,
-{
-    let profile_dir = base_dir.join("browser_profile");
-    std::fs::create_dir_all(&profile_dir)?;
+fn is_oauth_or_login_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    const OAUTH_PATTERNS: &[&str] = &[
+        "accounts.google.com",
+        "accounts.youtube.com",
+        "myaccount.google.com",
+        "facebook.com/dialog/oauth",
+        "facebook.com/login",
+        "instagram.com/accounts/login",
+        "api.instagram.com/oauth",
+        "appleid.apple.com",
+    ];
+    OAUTH_PATTERNS.iter().any(|pat| low.contains(pat))
+}
 
-    let mut context = WebContext::new(Some(profile_dir));
-
-    let window = WindowBuilder::new()
-        .with_title("LanAPP Explorar Pro")
-        .with_inner_size(LogicalSize::new(1180.0, 770.0))
-        .build(event_loop)?;
-
-    let is_dark = theme == "dark";
-    let init_js = EXPLORE_INIT_JS.replace("__LANAPP_THEME__", if is_dark { "dark" } else { "light" });
-
-    let mut builder = WebViewBuilder::with_web_context(&mut context)
-        .with_initialization_script(&init_js)
-        .with_new_window_req_handler(|url| {
-            // Popup shield: bloqueia abas/popups invasivos; navega apenas para HTTPS/HTTP conhecidos na mesma janela
-            let low = url.to_ascii_lowercase();
-            let allowed = low.starts_with("https://accounts.google.com")
-                || low.starts_with("https://www.instagram.com")
-                || low.starts_with("https://www.facebook.com")
-                || low.starts_with("https://www.youtube.com");
-            allowed
-        })
-        .with_ipc_handler(move |req| {
-            if let Ok(cmd) = serde_json::from_str::<BrowserIpcCommand>(req.body()) {
-                on_ipc(cmd);
-            }
-        });
-
-    if let Some(u) = initial_url.filter(|s| s.starts_with("http")) {
-        builder = builder.with_url(u);
+pub fn normalize_address(input: &str) -> String {
+    let v = input.trim();
+    if v.is_empty() {
+        return String::new();
+    }
+    let low = v.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        v.to_string()
+    } else if v.contains('.') && !v.contains(' ') {
+        format!("https://{v}")
     } else {
-        builder = builder.with_html(start_page_html(is_dark));
+        let encoded = url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+        format!("https://www.youtube.com/results?search_query={encoded}")
+    }
+}
+
+fn short_title_from_url(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let clean = host.strip_prefix("www.").unwrap_or(host);
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+    }
+    "Carregando...".to_string()
+}
+
+impl BrowserManager {
+    pub fn new(base_dir: &Path) -> anyhow::Result<Self> {
+        let profile_dir = base_dir.join("browser_profile");
+        std::fs::create_dir_all(&profile_dir)?;
+
+        let context = WebContext::new(Some(profile_dir));
+        let viewport = Rect {
+            position: LogicalPosition::new(0.0, 120.0).into(),
+            size: LogicalSize::new(900.0, 500.0).into(),
+        };
+
+        Ok(Self {
+            tabs: Vec::new(),
+            context,
+            active_tab_id: None,
+            next_tab_id: 1,
+            viewport,
+            visible: false,
+        })
     }
 
-    let webview = builder.build(&window)?;
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
 
-    Ok(BrowserWindow {
-        window,
-        webview,
-        _context: context,
-    })
+    pub fn active_tab(&self) -> Option<&BrowserTab> {
+        let id = self.active_tab_id?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut BrowserTab> {
+        let id = self.active_tab_id?;
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn active_webview(&self) -> Option<&WebView> {
+        self.active_tab().map(|t| &t.webview)
+    }
+
+    pub fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut BrowserTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn set_viewport(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.viewport = Rect {
+            position: LogicalPosition::new(x, y).into(),
+            size: LogicalSize::new(w, h).into(),
+        };
+        if self.visible {
+            if let Some(tab) = self.active_tab() {
+                let _ = tab.webview.set_bounds(self.viewport);
+            }
+        }
+    }
+
+    pub fn reapply_viewport(&self) {
+        if self.visible {
+            if let Some(tab) = self.active_tab() {
+                let _ = tab.webview.set_bounds(self.viewport);
+            }
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        let active_id = self.active_tab_id;
+        for tab in &self.tabs {
+            let show = visible && Some(tab.id) == active_id;
+            let _ = tab.webview.set_visible(show);
+            if show {
+                let _ = tab.webview.set_bounds(self.viewport);
+            }
+        }
+    }
+
+    pub fn list_tabs(&self) -> Vec<BrowserTabInfo> {
+        let active_id = self.active_tab_id;
+        self.tabs
+            .iter()
+            .map(|t| BrowserTabInfo {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                is_home: t.is_home,
+                active: Some(t.id) == active_id,
+            })
+            .collect()
+    }
+
+    pub fn new_tab<FIpc, FNew, FTitle>(
+        &mut self,
+        parent_window: &Window,
+        url_opt: Option<&str>,
+        theme: &str,
+        on_ipc: FIpc,
+        on_new_tab: FNew,
+        on_title: FTitle,
+    ) -> anyhow::Result<u64>
+    where
+        FIpc: Fn(u64, BrowserIpcCommand) + Send + Sync + 'static,
+        FNew: Fn(Option<String>) + Send + Sync + 'static,
+        FTitle: Fn(u64, String) + Send + Sync + 'static,
+    {
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let is_dark = theme == "dark";
+        let init_js = EXPLORE_INIT_JS
+            .replace("__LANAPP_THEME__", if is_dark { "dark" } else { "light" })
+            .replace("__LANAPP_TAB_ID__", &tab_id.to_string());
+
+        let normalized_url = url_opt
+            .map(normalize_address)
+            .filter(|s| s.starts_with("http"));
+
+        let mut builder = WebViewBuilder::with_web_context(&mut self.context)
+            .with_bounds(self.viewport)
+            .with_visible(self.visible)
+            .with_initialization_script(&init_js)
+            .with_document_title_changed_handler(move |title| {
+                on_title(tab_id, title);
+            })
+            .with_new_window_req_handler(move |url| {
+                if is_oauth_or_login_url(&url) {
+                    return true;
+                }
+                let low = url.to_ascii_lowercase();
+                if low.starts_with("http://") || low.starts_with("https://") {
+                    on_new_tab(Some(url));
+                }
+                false
+            })
+            .with_ipc_handler(move |req| {
+                if let Ok(cmd) = serde_json::from_str::<BrowserIpcCommand>(req.body()) {
+                    on_ipc(tab_id, cmd);
+                }
+            });
+
+        let (is_home, initial_url, initial_title) = if let Some(u) = normalized_url {
+            builder = builder.with_url(&u);
+            (false, u.clone(), short_title_from_url(&u))
+        } else {
+            builder = builder.with_html(start_page_html(is_dark));
+            (true, String::new(), "Início".to_string())
+        };
+
+        let webview = builder.build_as_child(parent_window)?;
+
+        // Oculta aba anteriormente ativa antes de ativar a nova
+        for tab in &self.tabs {
+            let _ = tab.webview.set_visible(false);
+        }
+
+        if self.visible {
+            let _ = webview.set_bounds(self.viewport);
+            let _ = webview.set_visible(true);
+        }
+
+        self.tabs.push(BrowserTab {
+            id: tab_id,
+            title: initial_title,
+            url: initial_url,
+            webview,
+            is_home,
+        });
+        self.active_tab_id = Some(tab_id);
+
+        Ok(tab_id)
+    }
+
+    pub fn close_tab(&mut self, id: u64) -> Option<u64> {
+        let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let was_active = self.active_tab_id == Some(id);
+        let removed = self.tabs.remove(pos);
+        drop(removed);
+
+        if was_active {
+            if self.tabs.is_empty() {
+                self.active_tab_id = None;
+            } else {
+                let next_idx = if pos >= self.tabs.len() {
+                    self.tabs.len() - 1
+                } else {
+                    pos
+                };
+                self.active_tab_id = Some(self.tabs[next_idx].id);
+                if self.visible {
+                    let active = &self.tabs[next_idx];
+                    let _ = active.webview.set_bounds(self.viewport);
+                    let _ = active.webview.set_visible(true);
+                }
+            }
+        }
+        self.active_tab_id
+    }
+
+    pub fn switch_tab(&mut self, id: u64) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return false;
+        }
+        self.active_tab_id = Some(id);
+        for tab in &self.tabs {
+            let show = self.visible && tab.id == id;
+            let _ = tab.webview.set_visible(show);
+            if show {
+                let _ = tab.webview.set_bounds(self.viewport);
+            }
+        }
+        true
+    }
+
+    pub fn cycle_tab(&mut self, delta: isize) -> Option<u64> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let cur_idx = self
+            .active_tab_id
+            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid))
+            .unwrap_or(0);
+        let len = self.tabs.len() as isize;
+        let next_idx = (cur_idx as isize + delta).rem_euclid(len) as usize;
+        let next_id = self.tabs[next_idx].id;
+        self.switch_tab(next_id);
+        Some(next_id)
+    }
+
+    pub fn navigate_active(&mut self, input: &str, theme: &str) {
+        let target = normalize_address(input);
+        if target.is_empty() {
+            self.go_home_active(theme);
+            return;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            tab.is_home = false;
+            tab.url = target.clone();
+            tab.title = short_title_from_url(&target);
+            let _ = tab.webview.load_url(&target);
+        }
+    }
+
+    pub fn go_home_active(&mut self, theme: &str) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.is_home = true;
+            tab.url.clear();
+            tab.title = "Início".to_string();
+            load_home(&tab.webview, theme);
+        }
+    }
+
+    pub fn go_home_tab(&mut self, tab_id: u64, theme: &str) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.is_home = true;
+            tab.url.clear();
+            tab.title = "Início".to_string();
+            load_home(&tab.webview, theme);
+        }
+    }
+
+    pub fn reload_home_tabs(&mut self, theme: &str) {
+        for tab in &mut self.tabs {
+            if tab.is_home {
+                load_home(&tab.webview, theme);
+            }
+        }
+    }
+
+    pub fn go_back(&self) {
+        if let Some(wv) = self.active_webview() {
+            let _ = wv.evaluate_script("history.back();");
+        }
+    }
+
+    pub fn go_forward(&self) {
+        if let Some(wv) = self.active_webview() {
+            let _ = wv.evaluate_script("history.forward();");
+        }
+    }
+
+    pub fn reload(&self) {
+        if let Some(wv) = self.active_webview() {
+            let _ = wv.evaluate_script("location.reload();");
+        }
+    }
+
+    pub fn update_tab_title(&mut self, tab_id: u64, title: String) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            if tab.is_home && trimmed == "LanAPP Explorar Pro" {
+                tab.title = "Início".to_string();
+            } else {
+                tab.title = trimmed.to_string();
+            }
+        }
+    }
+
+    pub fn update_tab_url(&mut self, tab_id: u64, url: String) {
+        if !url.starts_with("http") {
+            return;
+        }
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.is_home = false;
+            tab.url = url;
+        }
+    }
+
+    /// Captura cookies de **apenas 1 aba viva** (todas compartilham o mesmo `WebContext` / `CookieManager`).
+    pub fn snapshot_cookies_one_tab(&self) -> (Vec<RawCookie>, String) {
+        let Some(wv) = self.active_webview().or_else(|| self.tabs.first().map(|t| &t.webview)) else {
+            return (Vec::new(), String::new());
+        };
+        let current_host = wv
+            .url()
+            .ok()
+            .and_then(|u| url::Url::parse(&u).ok())
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+
+        let Ok(cookies) = wv.cookies() else {
+            return (Vec::new(), current_host);
+        };
+
+        let raw = cookies
+            .into_iter()
+            .map(|c| RawCookie {
+                domain: c.domain().unwrap_or_default().to_string(),
+                path: c.path().unwrap_or("/").to_string(),
+                secure: c.secure().unwrap_or(false),
+                name: c.name().to_string(),
+                value: c.value().to_string(),
+            })
+            .collect();
+
+        (raw, current_host)
+    }
+
+    /// Exportação síncrona de cookies de apenas 1 aba viva (uso no shutdown).
+    pub fn export_all_cookies(&self, destino: &Path) -> usize {
+        let (raw, host) = self.snapshot_cookies_one_tab();
+        if raw.is_empty() {
+            return 0;
+        }
+        merge_and_save_cookies(raw, &host, destino)
+    }
+
+    pub fn destroy_all(&mut self) {
+        self.tabs.clear();
+        self.active_tab_id = None;
+        self.visible = false;
+    }
 }
 
 pub fn load_home(webview: &WebView, theme: &str) {
     let _ = webview.load_html(&start_page_html(theme == "dark"));
 }
 
-pub fn export_cookies_netscape(webview: &WebView, destino: &Path) -> usize {
-    let Ok(cookies) = webview.cookies() else {
+fn normalize_cookie_domain(raw: &str) -> (String, &'static str) {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return (String::new(), "FALSE");
+    }
+    if trimmed.starts_with('.') {
+        return (trimmed, "TRUE");
+    }
+    if trimmed.contains('.') {
+        (format!(".{trimmed}"), "TRUE")
+    } else {
+        (trimmed, "FALSE")
+    }
+}
+
+/// Faz merge com `cookies.txt` existente e grava atomicamente (`tmp` + `rename`).
+/// Nunca apaga `cookies.txt` se `cookies` vier vazio.
+pub fn merge_and_save_cookies(cookies: Vec<RawCookie>, current_host: &str, destino: &Path) -> usize {
+    if cookies.is_empty() {
         return 0;
-    };
-    let current_host = webview
-        .url()
-        .ok()
-        .and_then(|u| url::Url::parse(&u).ok())
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
+    }
 
-    let mut lines = vec![
-        "# Netscape HTTP Cookie File".to_string(),
-        "# Gerado automaticamente pelo LanAPP Explorar Pro".to_string(),
-    ];
+    let default_expiry = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_add(30 * 24 * 3600))
+        .unwrap_or(1_900_000_000);
+
+    let mut merged: std::collections::BTreeMap<(String, String, String), String> =
+        std::collections::BTreeMap::new();
+    if let Ok(existing) = std::fs::read_to_string(destino) {
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            if parts.len() != 7 {
+                continue;
+            }
+            let (domain, include_sub) = normalize_cookie_domain(parts[0]);
+            if domain.is_empty() {
+                continue;
+            }
+            let path = parts[2].to_string();
+            let secure = if parts[3].eq_ignore_ascii_case("TRUE") {
+                "TRUE"
+            } else {
+                "FALSE"
+            };
+            let exp_num = parts[4].parse::<u64>().unwrap_or(0);
+            let exp = if exp_num == 0 { default_expiry } else { exp_num };
+            let name = parts[5].to_string();
+            let value = parts[6].to_string();
+            if value.is_empty() {
+                continue;
+            }
+            merged.insert(
+                (domain.clone(), path.clone(), name.clone()),
+                format!("{domain}\t{include_sub}\t{path}\t{secure}\t{exp}\t{name}\t{value}"),
+            );
+        }
+    }
+
     let mut total = 0usize;
-
     for c in cookies {
-        let domain = c
-            .domain()
-            .filter(|d| !d.is_empty())
-            .unwrap_or(current_host.as_str());
-        if domain.is_empty() {
+        let raw_domain = if c.domain.is_empty() {
+            current_host
+        } else {
+            c.domain.as_str()
+        };
+        let (domain, include_sub) = normalize_cookie_domain(raw_domain);
+        if domain.is_empty() || c.value.is_empty() {
             continue;
         }
-        let include_sub = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
-        let path = c.path().filter(|p| !p.is_empty()).unwrap_or("/");
-        let secure = if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" };
-        let name = c.name();
-        let value = c.value();
-        lines.push(format!(
-            "{domain}\t{include_sub}\t{path}\t{secure}\t0\t{name}\t{value}"
-        ));
+        let path = if c.path.is_empty() { "/" } else { c.path.as_str() }.to_string();
+        let secure = if c.secure { "TRUE" } else { "FALSE" };
+        merged.insert(
+            (domain.clone(), path.clone(), c.name.clone()),
+            format!(
+                "{domain}\t{include_sub}\t{path}\t{secure}\t{default_expiry}\t{}\t{}",
+                c.name, c.value
+            ),
+        );
         total += 1;
     }
 
-    if total > 0 {
+    if total > 0 && !merged.is_empty() {
+        let mut lines = vec![
+            "# Netscape HTTP Cookie File".to_string(),
+            "# Gerado automaticamente pelo LanAPP Explorar Pro".to_string(),
+        ];
+        lines.extend(merged.into_values());
         if let Some(parent) = destino.parent() {
             let _ = std::fs::create_dir_all(parent);
-            let tmp = parent.join("cookies.txt.tmp");
+            let tmp = parent.join(format!("cookies.tmp.{}", uuid::Uuid::new_v4().simple()));
             if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
                 let _ = std::fs::rename(&tmp, destino);
             }
@@ -198,12 +645,12 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 32px 24px 100px;
+    padding: 32px 24px 60px;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { width: 100%; max-width: 740px; animation: rise 0.42s cubic-bezier(0.22, 1, 0.36, 1); }
+  .wrap { width: 100%; max-width: 740px; animation: rise 0.36s cubic-bezier(0.22, 1, 0.36, 1); }
   @keyframes rise {
-    from { opacity: 0; transform: translateY(14px) scale(0.985); }
+    from { opacity: 0; transform: translateY(12px) scale(0.985); }
     to { opacity: 1; transform: translateY(0) scale(1); }
   }
   .head { text-align: center; margin-bottom: 24px; }
@@ -250,7 +697,7 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
     text-decoration: none;
     color: var(--text);
     box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
-    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
   }
   .tile:hover { transform: translateY(-3px); box-shadow: 0 16px 34px rgba(15, 23, 42, 0.12); }
   .tile:active { transform: scale(0.96); }
@@ -260,7 +707,7 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
   }
   .tile span { font-size: 13px; font-weight: 600; }
   .hint {
-    margin-top: 22px; text-align: center; font-size: 12px; color: var(--muted); line-height: 1.5;
+    margin-top: 22px; text-align: center; font-size: 12px; color: var(--muted); line-height: 1.6;
   }
 </style>
 </head>
@@ -268,7 +715,7 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
   <div class="wrap">
     <div class="head">
       <h1>Explorar Pro</h1>
-      <p>Navegue com bloqueio de popups, sincronização automática de cookies e captura direta</p>
+      <p>Navegue com abas integradas, bloqueio de popups e sincronização automática de cookies</p>
     </div>
     <div class="search-mode">
       <button type="button" class="mode-btn active" id="mYt" onclick="setMode('yt')">Buscar no YouTube</button>
@@ -312,8 +759,8 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
       </a>
     </div>
     <p class="hint">
-      Cache em disco limitado a 32 MB (mídia 16 MB) para manter seu SSD sempre leve.<br>
-      Atalhos: <b>Ctrl+L</b> endereço · <b>Ctrl+Shift+M</b> MP3 · <b>Ctrl+Shift+V</b> MP4 · <b>Ctrl+Shift+H</b> ocultar barra
+      Atalhos: <b>Ctrl+L</b> endereço · <b>Ctrl+T</b> nova aba · <b>Ctrl+W</b> fechar aba · <b>Ctrl+Tab</b> alternar aba<br>
+      <b>Ctrl+Shift+M</b> baixar MP3 · <b>Ctrl+Shift+V</b> baixar MP4 · <b>Alt+←/→</b> voltar/avançar
     </p>
   </div>
   <script>
@@ -344,8 +791,10 @@ const START_PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
 
 const EXPLORE_INIT_JS: &str = r##"
 (function() {
+  const TAB_ID = __LANAPP_TAB_ID__;
   const pending = {};
   let seq = 0;
+
   window.__lanapp_explore_resolve = function(id, ok, val) {
     const p = pending[id];
     if (!p) return;
@@ -353,17 +802,24 @@ const EXPLORE_INIT_JS: &str = r##"
     if (ok) p.resolve(val); else p.reject(new Error(val));
   };
 
+  function postRaw(payload) {
+    try {
+      window.ipc.postMessage(JSON.stringify(payload));
+    } catch (_) {}
+  }
+
   function callExplore(payload) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
       pending[id] = { resolve, reject };
-      window.ipc.postMessage(JSON.stringify(Object.assign({ id }, payload)));
+      postRaw(Object.assign({ id }, payload));
     });
   }
 
   window.pywebview = {
     api: {
-      ir_inicio: () => window.ipc.postMessage(JSON.stringify({ action: 'ir_inicio' })),
+      tab_id: TAB_ID,
+      ir_inicio: () => postRaw({ action: 'ir_inicio' }),
       sincronizar_cookies: () => callExplore({ action: 'sincronizar_cookies' }),
       listar_clientes: () => callExplore({ action: 'listar_clientes' }),
       baixar: (formato, target_url, is_playlist, limit, cliente) => callExplore({
@@ -377,9 +833,46 @@ const EXPLORE_INIT_JS: &str = r##"
     }
   };
 
+  function isEditable(el) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || el.isContentEditable;
+  }
+
+  // Atalhos globais registrados FORA de injectOverlay() para funcionar também na start page interna
+  window.addEventListener('keydown', (e) => {
+    const k = (e.key || '').toLowerCase();
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && k === 'l') {
+      e.preventDefault();
+      postRaw({ action: 'focus_omnibox' });
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === 't') {
+      e.preventDefault();
+      postRaw({ action: 'new_tab' });
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && k === 'w') {
+      e.preventDefault();
+      postRaw({ action: 'close_tab' });
+    } else if (e.ctrlKey && !e.altKey && e.key === 'Tab') {
+      e.preventDefault();
+      postRaw({ action: e.shiftKey ? 'prev_tab' : 'next_tab' });
+    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === 'm') {
+      e.preventDefault();
+      postRaw({ action: 'shortcut_download', formato: 'MP3' });
+    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === 'v') {
+      if (isEditable(document.activeElement)) return;
+      e.preventDefault();
+      postRaw({ action: 'shortcut_download', formato: 'MP4' });
+    } else if (e.altKey && !e.ctrlKey && e.key === 'ArrowLeft') {
+      e.preventDefault();
+      history.back();
+    } else if (e.altKey && !e.ctrlKey && e.key === 'ArrowRight') {
+      e.preventDefault();
+      history.forward();
+    }
+  }, true);
+
   // Auto-sync inteligente de cookies (debounce 15s por domínio autenticável)
   const AUTH_DOMAINS = ['youtube.com', 'instagram.com', 'tiktok.com', 'facebook.com'];
-  let lastCookieSync = {};
+  const lastCookieSync = {};
   function maybeAutoSyncCookies() {
     const host = (location.hostname || '').toLowerCase();
     if (!AUTH_DOMAINS.some(d => host.includes(d))) return;
@@ -389,253 +882,48 @@ const EXPLORE_INIT_JS: &str = r##"
     window.pywebview.api.sincronizar_cookies().catch(() => {});
   }
 
-  function detectPlatform(urlStr) {
-    const u = (urlStr || '').toLowerCase();
-    if (u.includes('youtube.com') || u.includes('youtu.be')) return 'YouTube';
-    if (u.includes('instagram.com') || u.includes('instagr.am')) return 'Instagram';
-    if (u.includes('tiktok.com')) return 'TikTok';
-    if (u.includes('facebook.com') || u.includes('fb.watch')) return 'Facebook';
-    if (u.includes('soundcloud.com')) return 'SoundCloud';
-    if (u.includes('x.com') || u.includes('twitter.com')) return 'X';
-    return '';
-  }
-
-  function isPlaylistUrl(urlStr) {
-    const u = (urlStr || '').toLowerCase();
-    return u.includes('list=') || u.includes('/playlist') || u.includes('/sets/') || /youtube\.com\/@[^/]+\/videos/.test(u);
-  }
-
-  function injectOverlay() {
+  // Rastreamento de URL (incluindo rotas SPA)
+  let lastReportedUrl = '';
+  function reportUrlState() {
     if (!location.protocol.startsWith('http')) return;
-    if (document.getElementById('lanapp-safari-pill')) return;
-    const root = document.body || document.documentElement;
-    if (!root) return;
+    const cur = location.href;
+    if (cur === lastReportedUrl) return;
+    lastReportedUrl = cur;
+    postRaw({ action: 'url_changed', url: cur });
+    maybeAutoSyncCookies();
+  }
 
-    let barHidden = false;
-    let selectedClient = '';
-
-    const pill = document.createElement('div');
-    pill.id = 'lanapp-safari-pill';
-    pill.style.cssText = [
-      'position:fixed', 'bottom:14px', 'left:50%', 'transform:translateX(-50%)',
-      'z-index:2147483647',
-      'display:flex', 'align-items:center', 'gap:5px', 'flex-wrap:nowrap',
-      'max-width:96vw', 'padding:6px 10px', 'border-radius:999px',
-      'background:rgba(15, 23, 42, 0.86)',
-      'backdrop-filter:blur(22px) saturate(180%)',
-      '-webkit-backdrop-filter:blur(22px) saturate(180%)',
-      'border:1px solid rgba(255, 255, 255, 0.18)',
-      'box-shadow:0 14px 36px rgba(0, 0, 0, 0.36)',
-      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-      'color:#f8fafc', 'user-select:none',
-      'transition:transform 0.2s ease, opacity 0.2s ease'
-    ].join(';');
-
-    const restoreBtn = document.createElement('button');
-    restoreBtn.textContent = 'LanAPP ▲';
-    restoreBtn.title = 'Mostrar barra Explorar (Ctrl+Shift+H)';
-    restoreBtn.style.cssText = [
-      'position:fixed', 'bottom:10px', 'right:14px', 'z-index:2147483647',
-      'display:none', 'border:1px solid rgba(255,255,255,0.2)',
-      'border-radius:999px', 'padding:6px 12px', 'cursor:pointer',
-      'background:rgba(15,23,42,0.82)', 'color:#fff', 'font-size:11.5px', 'font-weight:700',
-      'backdrop-filter:blur(16px)'
-    ].join(';');
-
-    function toggleBar() {
-      barHidden = !barHidden;
-      pill.style.display = barHidden ? 'none' : 'flex';
-      restoreBtn.style.display = barHidden ? 'block' : 'none';
-    }
-    restoreBtn.onclick = toggleBar;
-
-    function mkBtn(label, bg, title, fn) {
-      const b = document.createElement('button');
-      b.textContent = label;
-      b.title = title;
-      b.style.cssText = [
-        'display:inline-flex', 'align-items:center', 'gap:4px',
-        'border:none', 'border-radius:999px', 'padding:6px 10px',
-        'cursor:pointer', 'font-size:11.5px', 'font-weight:600',
-        'color:#ffffff', 'background:' + bg,
-        'transition:transform 0.14s ease', 'white-space:nowrap'
-      ].join(';');
-      b.onmousedown = () => { b.style.transform = 'scale(0.95)'; };
-      b.onmouseup = () => { b.style.transform = 'scale(1)'; };
-      b.onmouseleave = () => { b.style.transform = 'scale(1)'; };
-      b.onclick = fn;
-      return b;
-    }
-
-    pill.appendChild(mkBtn('‹', 'rgba(255,255,255,0.12)', 'Voltar (Alt+←)', () => history.back()));
-    pill.appendChild(mkBtn('›', 'rgba(255,255,255,0.12)', 'Avançar (Alt+→)', () => history.forward()));
-    pill.appendChild(mkBtn('↻', 'rgba(255,255,255,0.12)', 'Recarregar (F5)', () => location.reload()));
-    pill.appendChild(mkBtn('Início', 'rgba(255,255,255,0.12)', 'Início', () => window.pywebview.api.ir_inicio()));
-
-    // Omnibox editável
-    const omnibox = document.createElement('input');
-    omnibox.type = 'text';
-    omnibox.value = location.href;
-    omnibox.title = 'URL ou busca (Ctrl+L)';
-    omnibox.style.cssText = [
-      'width:220px', 'min-width:120px', 'height:28px', 'border-radius:999px',
-      'border:1px solid rgba(255,255,255,0.16)', 'background:rgba(255,255,255,0.10)',
-      'color:#f8fafc', 'padding:0 11px', 'font-size:11.5px', 'outline:none'
-    ].join(';');
-    omnibox.addEventListener('focus', () => omnibox.select());
-    omnibox.addEventListener('keydown', (e) => {
-      e.stopPropagation();
-      if (e.key === 'Enter') {
-        let v = omnibox.value.trim();
-        if (!v) return;
-        if (/^https?:\/\//i.test(v)) location.href = v;
-        else if (v.includes('.') && !v.includes(' ')) location.href = 'https://' + v;
-        else location.href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(v);
-      } else if (e.key === 'Escape') {
-        omnibox.value = location.href;
-        omnibox.blur();
-      }
-    });
-    pill.appendChild(omnibox);
-
-    // Badge da plataforma detectada
-    const platBadge = document.createElement('span');
-    platBadge.style.cssText = 'font-size:10.5px;font-weight:700;padding:3px 7px;border-radius:999px;background:rgba(56,189,248,0.22);color:#7dd3fc;display:none;white-space:nowrap;';
-    pill.appendChild(platBadge);
-
-    // Seletor de destino (Rápidos vs. Cliente)
-    const destSel = document.createElement('select');
-    destSel.title = 'Pasta de destino';
-    destSel.style.cssText = [
-      'height:28px', 'border-radius:999px', 'border:1px solid rgba(255,255,255,0.18)',
-      'background:rgba(30,41,59,0.95)', 'color:#f8fafc', 'padding:0 8px',
-      'font-size:11px', 'font-weight:600', 'outline:none', 'max-width:130px', 'cursor:pointer'
-    ].join(';');
-    function fillDestOptions(clients) {
-      const prev = selectedClient;
-      destSel.replaceChildren();
-      const quick = document.createElement('option');
-      quick.value = '';
-      quick.textContent = 'Rápidos';
-      destSel.appendChild(quick);
-      (clients || []).forEach(c => {
-        const o = document.createElement('option');
-        o.value = c;
-        o.textContent = c;
-        destSel.appendChild(o);
-      });
-      destSel.value = prev;
-    }
-    fillDestOptions([]);
-    destSel.addEventListener('change', () => { selectedClient = destSel.value; });
-    destSel.addEventListener('focus', () => {
-      window.pywebview.api.listar_clientes().then(fillDestOptions).catch(() => {});
-    });
-    pill.appendChild(destSel);
-    window.pywebview.api.listar_clientes().then(fillDestOptions).catch(() => {});
-
-    const st = document.createElement('span');
-    st.style.cssText = 'font-size:11px;color:#cbd5e1;padding:0 4px;display:none;white-space:nowrap;';
-    function showStatus(msg) {
-      st.textContent = msg;
-      st.style.display = 'inline';
-      setTimeout(() => { if (st.textContent === msg) st.style.display = 'none'; }, 3000);
-    }
-
-    async function quickDownload(fmt, isPl, limit) {
-      showStatus(`Enviando ${isPl ? 'Playlist' : fmt}...`);
-      try {
-        const r = await window.pywebview.api.baixar(fmt, location.href, Boolean(isPl), Number(limit || 0), selectedClient);
-        showStatus(r || 'Adicionado!');
-      } catch (e) { showStatus('Erro'); }
-    }
-
-    pill.appendChild(mkBtn('MP3', '#007aff', 'Baixar áudio MP3 (Ctrl+Shift+M)', () => quickDownload('MP3', false, 0)));
-    pill.appendChild(mkBtn('MP4', '#10b981', 'Baixar vídeo MP4 (Ctrl+Shift+V)', () => quickDownload('MP4', false, 0)));
-    const plBtn = mkBtn('Playlist', '#8b5cf6', 'Baixar playlist detectada', () => quickDownload('MP3', true, 0));
-    plBtn.style.display = 'none';
-    pill.appendChild(plBtn);
-
-    pill.appendChild(mkBtn('Cookies', 'rgba(255,255,255,0.14)', 'Sincronizar cookies agora', async () => {
-      showStatus('Sincronizando...');
-      try {
-        const r = await window.pywebview.api.sincronizar_cookies();
-        showStatus(r || 'OK');
-      } catch (e) { showStatus('Falhou'); }
-    }));
-    pill.appendChild(mkBtn('▾', 'rgba(255,255,255,0.12)', 'Ocultar barra (Ctrl+Shift+H)', toggleBar));
-    pill.appendChild(st);
-
-    root.appendChild(pill);
-    root.appendChild(restoreBtn);
-
-    // Atualiza Omnibox, badge e botão Playlist em navegações SPA
-    let lastHref = '';
-    function syncUrlState() {
-      const cur = location.href;
-      if (cur === lastHref) return;
-      lastHref = cur;
-      if (document.activeElement !== omnibox) omnibox.value = cur;
-      const plat = detectPlatform(cur);
-      if (plat) {
-        platBadge.textContent = plat;
-        platBadge.style.display = 'inline-block';
-      } else {
-        platBadge.style.display = 'none';
-      }
-      plBtn.style.display = isPlaylistUrl(cur) ? 'inline-flex' : 'none';
-      maybeAutoSyncCookies();
-    }
-    syncUrlState();
-
+  if (location.protocol.startsWith('http')) {
     const _push = history.pushState;
     history.pushState = function() {
       const r = _push.apply(this, arguments);
-      setTimeout(syncUrlState, 60);
+      setTimeout(reportUrlState, 60);
       return r;
     };
     const _replace = history.replaceState;
     history.replaceState = function() {
       const r = _replace.apply(this, arguments);
-      setTimeout(syncUrlState, 60);
+      setTimeout(reportUrlState, 60);
       return r;
     };
-    window.addEventListener('popstate', () => setTimeout(syncUrlState, 60));
-    setInterval(syncUrlState, 1200);
+    window.addEventListener('popstate', () => setTimeout(reportUrlState, 60));
+    setInterval(reportUrlState, 1500);
+    setTimeout(reportUrlState, 80);
+  }
 
-    // Atalhos de teclado
-    window.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && e.key.toLowerCase() === 'l') {
-        e.preventDefault();
-        if (barHidden) toggleBar();
-        omnibox.focus();
-      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'h') {
-        e.preventDefault();
-        toggleBar();
-      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') {
-        e.preventDefault();
-        quickDownload('MP3', false, 0);
-      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'v') {
-        e.preventDefault();
-        quickDownload('MP4', false, 0);
-      } else if (e.altKey && e.key === 'ArrowLeft') {
-        e.preventDefault();
-        history.back();
-      } else if (e.altKey && e.key === 'ArrowRight') {
-        e.preventDefault();
-        history.forward();
-      } else if (e.key === 'Escape') {
-        closeCtx();
-      }
-    }, true);
+  function injectOverlay() {
+    if (!location.protocol.startsWith('http')) return;
+    if (document.getElementById('lanapp-ctx-menu')) return;
+    const root = document.body || document.documentElement;
+    if (!root) return;
 
-    // Menu de contexto Glass
+    // Menu de contexto Glass (a barra de navegação agora é nativa na UI principal)
     const ctx = document.createElement('div');
     ctx.id = 'lanapp-ctx-menu';
     ctx.style.cssText = [
       'position:fixed', 'display:none', 'z-index:2147483647',
       'min-width:252px', 'padding:6px', 'border-radius:16px',
-      'background:rgba(18, 22, 34, 0.92)',
+      'background:rgba(18, 22, 34, 0.94)',
       'backdrop-filter:blur(28px) saturate(190%)',
       '-webkit-backdrop-filter:blur(28px) saturate(190%)',
       'border:1px solid rgba(255,255,255,0.22)',
@@ -647,6 +935,20 @@ const EXPLORE_INIT_JS: &str = r##"
 
     let currentTargetUrl = '';
     function closeCtx() { ctx.style.display = 'none'; }
+
+    function mkMiniBtn(label, bg, title, fn) {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.title = title;
+      b.style.cssText = [
+        'display:inline-flex', 'align-items:center', 'gap:4px',
+        'border:none', 'border-radius:999px', 'padding:5px 10px',
+        'cursor:pointer', 'font-size:11.5px', 'font-weight:600',
+        'color:#ffffff', 'background:' + bg, 'white-space:nowrap'
+      ].join(';');
+      b.onclick = fn;
+      return b;
+    }
 
     function ctxItem(label, badge, fn) {
       const row = document.createElement('button');
@@ -677,13 +979,8 @@ const EXPLORE_INIT_JS: &str = r##"
       return d;
     }
 
-    async function dispatch(fmt, isPl, limit) {
-      const label = isPl ? (limit ? `Playlist (${limit})` : 'Playlist') : fmt;
-      showStatus(`Enviando ${label}...`);
-      try {
-        const r = await window.pywebview.api.baixar(fmt, currentTargetUrl, Boolean(isPl), Number(limit || 0), selectedClient);
-        showStatus(r || 'Adicionado!');
-      } catch (e) { showStatus('Erro ao enviar'); }
+    function dispatch(fmt, isPl, limit) {
+      window.pywebview.api.baixar(fmt, currentTargetUrl, Boolean(isPl), Number(limit || 0), '').catch(() => {});
     }
 
     function buildCtxMenu() {
@@ -705,14 +1002,12 @@ const EXPLORE_INIT_JS: &str = r##"
       const numIn = document.createElement('input');
       numIn.type = 'number'; numIn.min = '1'; numIn.max = '500'; numIn.value = '20';
       numIn.style.cssText = 'width:62px;height:28px;border-radius:8px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.1);color:#fff;text-align:center;font-size:12px;outline:none;';
-      const btnGoMp3 = mkBtn('MP3', '#007aff', 'Baixar N primeiros em MP3', () => {
+      const btnGoMp3 = mkMiniBtn('MP3', '#007aff', 'Baixar N primeiros em MP3', () => {
         closeCtx(); dispatch('MP3', true, Math.max(1, parseInt(numIn.value || '20', 10)));
       });
-      btnGoMp3.style.padding = '5px 10px';
-      const btnGoMp4 = mkBtn('MP4', '#10b981', 'Baixar N primeiros em MP4', () => {
+      const btnGoMp4 = mkMiniBtn('MP4', '#10b981', 'Baixar N primeiros em MP4', () => {
         closeCtx(); dispatch('MP4', true, Math.max(1, parseInt(numIn.value || '20', 10)));
       });
-      btnGoMp4.style.padding = '5px 10px';
       customRow.appendChild(numIn);
       customRow.appendChild(btnGoMp3);
       customRow.appendChild(btnGoMp4);
@@ -743,6 +1038,9 @@ const EXPLORE_INIT_JS: &str = r##"
 
     window.addEventListener('mousedown', (e) => {
       if (e.button === 0 && !ctx.contains(e.target)) closeCtx();
+    }, true);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeCtx();
     }, true);
   }
 

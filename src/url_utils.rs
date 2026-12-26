@@ -14,7 +14,7 @@ static INLINE_URL_RE: OnceLock<Regex> = OnceLock::new();
 fn link_re() -> &'static Regex {
     LINK_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)https?://(?:www\.|m\.|music\.|vm\.|vt\.|web\.)?(?:youtube\.com/(?:watch\?[^\s]*v=[\w\-]+|shorts/[\w\-]+|live/[\w\-]+|playlist\?[^\s]*list=[\w\-]+)|youtu\.be/[\w\-]+|instagram\.com/(?:reels?|p|tv|share)/[\w\-]+|instagr\.am/[\w\-/]+|facebook\.com/(?:reel|watch|share(?:/[rv])?|[\w\.\-]+/videos)/[^\s]+|fb\.watch/[\w\-]+|tiktok\.com/(?:@[\w\.\-]+/(?:video|photo)/\d+|t/[\w\-]+)|(?:vm|vt)\.tiktok\.com/[\w\-]+|soundcloud\.com/[\w\-/]+|kwai\.com/[^\s]+|(?:x|twitter)\.com/[\w\-]+/status/\d+|vimeo\.com/\d+|dailymotion\.com/video/[\w\-]+)[^\s]*",
+            r"(?i)https?://(?:www\.|m\.|music\.|vm\.|vt\.|web\.|on\.)?(?:youtube\.com/(?:watch\?[^\s]*v=[\w\-]+|shorts/[\w\-]+|live/[\w\-]+|playlist\?[^\s]*list=[\w\-]+)|youtu\.be/[\w\-]+|instagram\.com/(?:[\w.\-]+/)?(?:reels?|p|tv|share)/[\w\-]+|instagr\.am/[\w\-/]+|facebook\.com/(?:reel|watch|share(?:/[rv])?|[\w\.\-]+/videos)/[^\s]+|fb\.watch/[\w\-]+|tiktok\.com/(?:@[\w\.\-]+/(?:video|photo)/\d+|t/[\w\-]+|v/\d+|share/video/\d+|embed/v2/\d+)|(?:vm|vt)\.tiktok\.com/[\w\-]+|soundcloud\.com/[\w\-/]+|kwai\.com/[^\s]+|(?:x|twitter)\.com/(?:i/web|[\w\-]+)/status/\d+|vimeo\.com/\d+|player\.vimeo\.com/video/\d+|dailymotion\.com/video/[\w\-]+|dai\.ly/[\w\-]+)[^\s]*",
         )
         .expect("LINK_RE valid")
     })
@@ -44,7 +44,39 @@ fn inline_url_re() -> &'static Regex {
     INLINE_URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://\S+"#).expect("INLINE_URL_RE valid"))
 }
 
-const SHORT_HOSTS: &[&str] = &["fb.watch", "vm.tiktok.com", "vt.tiktok.com", "instagr.am"];
+const SHORT_HOSTS: &[&str] = &[
+    "fb.watch",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "instagr.am",
+    "on.soundcloud.com",
+    "dai.ly",
+];
+
+fn eh_instagram_prefixo_reservado(url: &str) -> bool {
+    const RESERVADOS: &[&str] = &[
+        "explore",
+        "accounts",
+        "stories",
+        "direct",
+        "about",
+        "developer",
+        "legal",
+        "privacy",
+        "safety",
+    ];
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if !host.contains("instagram.com") {
+        return false;
+    }
+    if let Some(first) = parsed.path_segments().and_then(|mut s| s.next()) {
+        return RESERVADOS.contains(&first.to_ascii_lowercase().as_str());
+    }
+    false
+}
 
 pub fn normalizar_url(url: &str) -> String {
     let trimmed = url
@@ -95,7 +127,7 @@ pub fn extrair_links(texto: &str, permitir_genericos: bool) -> Vec<String> {
 
     for m in link_re().find_iter(texto) {
         let u = normalizar_url(m.as_str());
-        if !u.is_empty() && vistos.insert(u.clone()) {
+        if !u.is_empty() && !eh_instagram_prefixo_reservado(&u) && vistos.insert(u.clone()) {
             saida.push(u);
         }
     }
@@ -130,6 +162,12 @@ pub fn identificar_plataforma(url: &str) -> &'static str {
         "SoundCloud"
     } else if host.contains("x.com") || host.contains("twitter.com") {
         "X"
+    } else if host.contains("vimeo.com") {
+        "Vimeo"
+    } else if host.contains("dailymotion.com") || host == "dai.ly" || host.ends_with(".dai.ly") {
+        "Dailymotion"
+    } else if host.contains("kwai.com") {
+        "Kwai"
     } else {
         "Web"
     }
@@ -141,11 +179,13 @@ pub fn eh_youtube(url: &str) -> bool {
 
 pub fn eh_playlist(url: &str) -> bool {
     let low = url.to_ascii_lowercase();
-    if low.contains("list=")
-        || low.contains("/playlist")
-        || low.contains("/sets/")
-        || low.contains("/albums/")
-    {
+    if low.contains("list=") || low.contains("/playlist") {
+        return true;
+    }
+    let path_low = Url::parse(url)
+        .map(|p| p.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| low.split('?').next().unwrap_or(&low).to_string());
+    if path_low.contains("/sets/") || path_low.contains("/albums/") {
         return true;
     }
     playlist_channel_re().is_match(&low)
@@ -367,7 +407,7 @@ pub async fn resolver_redirecionamento(url: &str, client: &reqwest::Client) -> S
     if !eh_link_curto(url) {
         return url.to_string();
     }
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     if let Ok(resp) = client
         .head(url)
@@ -471,6 +511,66 @@ mod tests {
         assert_eq!(
             extrair_titulo_artista_par("Evidencias - Chitaozinho e Xororo"),
             Some(("Evidencias".to_string(), "Chitaozinho e Xororo".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_link_re_novos_padroes_e_negativos() {
+        let positivos = [
+            "https://on.soundcloud.com/AbCdEf123",
+            "https://dai.ly/x8abc12",
+            "https://www.instagram.com/fulano/reel/CxYz123/",
+            "https://x.com/i/web/status/1234567890",
+            "https://player.vimeo.com/video/123456789",
+            "https://m.tiktok.com/v/123456789.html",
+            "https://www.tiktok.com/share/video/123456789",
+            "https://www.tiktok.com/embed/v2/123456789",
+        ];
+        for url in positivos {
+            let encontrados = extrair_links(url, false);
+            assert_eq!(encontrados.len(), 1, "esperava capturar: {url}");
+        }
+
+        let negativos = [
+            "https://www.instagram.com/explore/tags/foo",
+            "https://www.instagram.com/explore/reel/CxYz123/",
+            "https://www.instagram.com/accounts/p/CxYz123/",
+            "https://www.instagram.com/stories/user/123456789",
+            "https://s.kw.ai/p/abc123",
+        ];
+        for url in negativos {
+            let encontrados = extrair_links(url, false);
+            assert!(encontrados.is_empty(), "nao deveria capturar: {url}, mas pegou {encontrados:?}");
+        }
+    }
+
+    #[test]
+    fn test_short_hosts_e_eh_playlist_path() {
+        assert!(eh_link_curto("https://on.soundcloud.com/AbCdEf123"));
+        assert!(eh_link_curto("https://dai.ly/x8abc12"));
+
+        assert!(eh_playlist("https://soundcloud.com/user/sets/minha-playlist"));
+        assert!(eh_playlist("https://soundcloud.com/user/albums/meu-album"));
+        assert!(!eh_playlist("https://soundcloud.com/user/faixa?in=user/sets/minha-playlist"));
+        assert!(!eh_playlist("https://soundcloud.com/user/faixa?in=user/albums/meu-album"));
+    }
+
+    #[test]
+    fn test_identificar_plataforma_novas() {
+        assert_eq!(identificar_plataforma("https://vimeo.com/123456789"), "Vimeo");
+        assert_eq!(
+            identificar_plataforma("https://player.vimeo.com/video/123456789"),
+            "Vimeo"
+        );
+        assert_eq!(
+            identificar_plataforma("https://www.dailymotion.com/video/x8abc12"),
+            "Dailymotion"
+        );
+        assert_eq!(identificar_plataforma("https://dai.ly/x8abc12"), "Dailymotion");
+        assert_eq!(identificar_plataforma("https://www.kwai.com/@user/video/123"), "Kwai");
+        assert_eq!(
+            identificar_plataforma("https://on.soundcloud.com/AbCdEf123"),
+            "SoundCloud"
         );
     }
 }
