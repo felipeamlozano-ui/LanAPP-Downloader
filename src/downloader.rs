@@ -58,7 +58,12 @@ const GENERICOS: &[&str] = &[
     "som original",
 ];
 
+#[cfg(target_os = "windows")]
 const ENCODERS_H264_GPU: &[&str] = &["h264_amf", "h264_nvenc", "h264_qsv", "h264_mf"];
+#[cfg(target_os = "macos")]
+const ENCODERS_H264_GPU: &[&str] = &["h264_videotoolbox"];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const ENCODERS_H264_GPU: &[&str] = &["h264_nvenc", "h264_qsv", "h264_vaapi"];
 
 const LOGIN_FLAGS: &[&str] = &[
     "empty media response",
@@ -758,6 +763,28 @@ fn candidate_tool_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".agy").join("bin"));
+        }
+        dirs.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".local").join("bin"));
+        }
+        dirs.push(PathBuf::from("/snap/bin"));
+        dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    }
+
     dirs
 }
 
@@ -894,15 +921,36 @@ fn dir_size_bytes(path: &Path) -> u64 {
 }
 
 fn limpar_dir_caches_browser(base_dir: &Path) -> u64 {
-    let eb_default = base_dir.join("browser_profile").join("EBWebView").join("Default");
-    let cache_dirs = [
-        eb_default.join("Cache"),
-        eb_default.join("Code Cache"),
-        eb_default.join("GPUCache"),
-        eb_default.join("Media Cache"),
-        base_dir.join("browser_profile").join("EBWebView").join("GrShaderCache"),
-        base_dir.join("browser_profile").join("EBWebView").join("ShaderCache"),
-    ];
+    let profile = base_dir.join("browser_profile");
+    let mut cache_dirs: Vec<PathBuf> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        let eb_root = profile.join("EBWebView");
+        let eb_default = eb_root.join("Default");
+        cache_dirs.extend([
+            eb_default.join("Cache"),
+            eb_default.join("Code Cache"),
+            eb_default.join("GPUCache"),
+            eb_default.join("Media Cache"),
+            eb_root.join("GrShaderCache"),
+            eb_root.join("ShaderCache"),
+        ]);
+    }
+
+    #[cfg(not(windows))]
+    {
+        cache_dirs.extend([
+            profile.join("WebKitCache"),
+            profile.join("NetworkCache"),
+            profile.join("CacheStorage"),
+            profile.join("GPUCache"),
+            profile.join("Cache"),
+            profile.join("Default").join("Cache"),
+            profile.join("Default").join("Code Cache"),
+        ]);
+    }
+
     let mut freed = 0u64;
     for dir in cache_dirs {
         if dir.is_dir() {
@@ -959,7 +1007,15 @@ pub async fn check_system_health(env: &EnvConfig) -> SystemDiagnostics {
             Some(v) => (true, v),
             None => (false, "Executável inválido ou inacessível".to_string()),
         },
-        None => (false, "Não encontrado (coloque em bin\\ ou instale via winget)".to_string()),
+        None => {
+            #[cfg(target_os = "windows")]
+            let hint = "Não encontrado (coloque em bin\\ ou instale via winget)";
+            #[cfg(target_os = "macos")]
+            let hint = "Não encontrado (instale via brew install yt-dlp)";
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let hint = "Não encontrado (instale via apt/dnf/pacman: yt-dlp)";
+            (false, hint.to_string())
+        }
     };
 
     let (ffmpeg_ok, ffmpeg_detail) = match find_tool_bin("ffmpeg") {
@@ -970,7 +1026,15 @@ pub async fn check_system_health(env: &EnvConfig) -> SystemDiagnostics {
             }
             None => (false, "Executável inválido ou inacessível".to_string()),
         },
-        None => (false, "Não encontrado (coloque em bin\\ ou instale via winget)".to_string()),
+        None => {
+            #[cfg(target_os = "windows")]
+            let hint = "Não encontrado (coloque em bin\\ ou instale via winget)";
+            #[cfg(target_os = "macos")]
+            let hint = "Não encontrado (instale via brew install ffmpeg)";
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let hint = "Não encontrado (instale via apt/dnf/pacman: ffmpeg)";
+            (false, hint.to_string())
+        }
     };
 
     let node_ok = has_node_runtime();
@@ -1080,6 +1144,8 @@ pub fn args_encoder_h264(encoder: &str) -> Vec<&'static str> {
             "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "yuv420p",
         ],
         "h264_mf" => vec!["-c:v", "h264_mf", "-pix_fmt", "yuv420p"],
+        "h264_videotoolbox" => vec!["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"],
+        "h264_vaapi" => vec!["-c:v", "h264_vaapi", "-qp", "23", "-pix_fmt", "yuv420p"],
         _ => vec![
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
         ],
@@ -2561,6 +2627,47 @@ pub fn find_agy_bin(env: &EnvConfig) -> Option<PathBuf> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/agy"),
+            PathBuf::from("/usr/local/bin/agy"),
+            PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".local").join("bin").join("agy"));
+            candidates.push(home.join(".agy").join("bin").join("agy"));
+            candidates.push(home.join(".gemini").join("antigravity").join("bin").join("agy"));
+            candidates.push(home.join(".gemini").join("antigravity-cli").join("bin").join("agy"));
+        }
+        for c in candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/usr/local/bin/agy"),
+            PathBuf::from("/usr/bin/agy"),
+            PathBuf::from("/snap/bin/agy"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/agy"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".local").join("bin").join("agy"));
+            candidates.push(home.join(".agy").join("bin").join("agy"));
+            candidates.push(home.join(".gemini").join("antigravity").join("bin").join("agy"));
+            candidates.push(home.join(".gemini").join("antigravity-cli").join("bin").join("agy"));
+        }
+        for c in candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+
     None
 }
 
@@ -3278,11 +3385,23 @@ mod tests {
 
     #[test]
     fn test_args_encoder_h264() {
-        assert_eq!(args_encoder_h264("h264_amf")[1], "h264_amf");
-        assert_eq!(args_encoder_h264("h264_nvenc")[1], "h264_nvenc");
-        assert_eq!(args_encoder_h264("h264_qsv")[1], "h264_qsv");
-        assert_eq!(args_encoder_h264("h264_mf")[1], "h264_mf");
-        assert_eq!(args_encoder_h264("libx264")[1], "libx264");
+        for enc in [
+            "h264_amf",
+            "h264_nvenc",
+            "h264_qsv",
+            "h264_mf",
+            "h264_videotoolbox",
+            "h264_vaapi",
+            "libx264",
+        ] {
+            let args = args_encoder_h264(enc);
+            assert_eq!(args[0], "-c:v");
+            assert_eq!(args[1], enc);
+            assert!(args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]), "missing yuv420p for {enc}");
+        }
+        let fallback = args_encoder_h264("unknown_encoder");
+        assert_eq!(fallback[1], "libx264");
+        assert!(fallback.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
     }
 
     #[test]

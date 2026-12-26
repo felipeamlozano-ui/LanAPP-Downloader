@@ -183,8 +183,68 @@ fn resolve_dir(raw: &str, fallback: &Path, base: &Path) -> anyhow::Result<PathBu
     Ok(p)
 }
 
+fn is_portable_dir(dir: &Path) -> bool {
+    dir.join("config.json").is_file() || dir.join(".portable").is_file()
+}
+
+#[cfg(target_os = "windows")]
+fn platform_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("LanAPP"))
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|s| !s.is_empty())
+                .map(|p| PathBuf::from(p).join("LanAPP"))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn platform_data_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("Library").join("Application Support").join("LanAPP"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn platform_data_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("lanapp"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|p| PathBuf::from(p).join(".local").join("share").join("lanapp"))
+        })
+}
+
+fn resolve_base_dir(
+    cwd: Option<PathBuf>,
+    exe_dir: Option<PathBuf>,
+    os_data_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(ref dir) = cwd {
+        if is_portable_dir(dir) {
+            return dir.clone();
+        }
+    }
+    if let Some(ref dir) = exe_dir {
+        if is_portable_dir(dir) {
+            return dir.clone();
+        }
+    }
+    if let Some(dir) = os_data_dir {
+        return dir;
+    }
+    cwd.unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn default_base_dir() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_base_dir(cwd, exe_dir, platform_data_dir())
 }
 
 #[derive(Debug, Clone)]
@@ -303,5 +363,46 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_base_dir_respects_portable_and_fallback() {
+        let root = std::env::temp_dir().join(format!("lanapp_base_dir_test_{}", uuid::Uuid::new_v4().simple()));
+        let cwd = root.join("cwd");
+        let exe_dir = root.join("exe_dir");
+        let os_data = root.join("os_data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        // Sem marcadores portáteis -> usa diretório de dados do SO
+        assert_eq!(
+            resolve_base_dir(Some(cwd.clone()), Some(exe_dir.clone()), Some(os_data.clone())),
+            os_data
+        );
+
+        // Marcador .portable em exe_dir -> usa exe_dir
+        std::fs::write(exe_dir.join(".portable"), "").unwrap();
+        assert_eq!(
+            resolve_base_dir(Some(cwd.clone()), Some(exe_dir.clone()), Some(os_data.clone())),
+            exe_dir
+        );
+
+        // config.json em cwd tem prioridade sobre exe_dir
+        std::fs::write(cwd.join("config.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_base_dir(Some(cwd.clone()), Some(exe_dir.clone()), Some(os_data.clone())),
+            cwd
+        );
+
+        // Sem os_data_dir e sem marcadores -> fallback para cwd ou "."
+        let clean = root.join("clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        assert_eq!(
+            resolve_base_dir(Some(clean.clone()), None, None),
+            clean
+        );
+        assert_eq!(resolve_base_dir(None, None, None), PathBuf::from("."));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
