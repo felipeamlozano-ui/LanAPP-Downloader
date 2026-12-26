@@ -26,10 +26,6 @@ pub struct PopupWindow {
     pub _webview: WebView,
 }
 
-pub fn read_clipboard_text() -> Option<String> {
-    platform::read_clipboard_text()
-}
-
 pub fn spawn_clipboard_watcher<FSilent, FPopup>(
     config: Arc<RwLock<AppConfig>>,
     shutdown: Arc<AtomicBool>,
