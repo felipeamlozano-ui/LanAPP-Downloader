@@ -655,7 +655,7 @@ pub fn traduzir_erro(raw: &str) -> String {
     format!("Falha no download: {truncated}")
 }
 
-fn configure_cmd_flags(cmd: &mut Command) {
+pub(crate) fn configure_cmd_flags(cmd: &mut Command) {
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     {

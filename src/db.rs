@@ -72,6 +72,11 @@ impl Database {
                  origem TEXT NOT NULL,
                  paused INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS photo_cache (
+                 cache_key TEXT PRIMARY KEY,
+                 analysis_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
              );",
         )
         .context("Falha ao inicializar schema/PRAGMAs SQLite")?;
@@ -119,7 +124,46 @@ impl Database {
         if let Ok(guard) = self.conn.lock() {
             let cutoff = now_unix_sec() - TITLE_CACHE_TTL_SEC;
             let _ = guard.execute("DELETE FROM title_cache WHERE updated_at < ?1", params![cutoff]);
+            let _ = guard.execute("DELETE FROM photo_cache WHERE updated_at < ?1", params![cutoff]);
             let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        }
+    }
+
+    pub fn get_photo_cache(&self, cache_key: &str) -> Option<String> {
+        let guard = self.conn.lock().ok()?;
+        let cutoff = now_unix_sec() - TITLE_CACHE_TTL_SEC;
+        guard
+            .query_row(
+                "SELECT analysis_json FROM photo_cache WHERE cache_key = ?1 AND updated_at >= ?2 LIMIT 1",
+                params![cache_key, cutoff],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn put_photo_cache(&self, cache_key: &str, analysis_json: &str) {
+        if let Ok(guard) = self.conn.lock() {
+            let ts = now_unix_sec();
+            let _ = guard.execute(
+                "INSERT INTO photo_cache (cache_key, analysis_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(cache_key) DO UPDATE SET
+                   analysis_json = excluded.analysis_json,
+                   updated_at = excluded.updated_at",
+                params![cache_key, analysis_json, ts],
+            );
+            let total: i64 = guard
+                .query_row("SELECT COUNT(*) FROM photo_cache", [], |r| r.get(0))
+                .unwrap_or(0);
+            if total > TITLE_CACHE_MAX_ROWS {
+                let excess = total - TITLE_CACHE_MAX_ROWS;
+                let _ = guard.execute(
+                    "DELETE FROM photo_cache WHERE cache_key IN (SELECT cache_key FROM photo_cache ORDER BY updated_at ASC LIMIT ?1)",
+                    params![excess],
+                );
+            }
         }
     }
 
@@ -294,5 +338,12 @@ mod tests {
         assert!(loaded[0].paused);
         db.remove_pending_item("abc123");
         assert!(db.load_pending_items().is_empty());
+
+        assert!(db.get_photo_cache("sha256:v1:3x4:print_sharp").is_none());
+        db.put_photo_cache("sha256:v1:3x4:print_sharp", r#"{"exposure_ev":0.2}"#);
+        assert_eq!(
+            db.get_photo_cache("sha256:v1:3x4:print_sharp").as_deref(),
+            Some(r#"{"exposure_ev":0.2}"#)
+        );
     }
 }

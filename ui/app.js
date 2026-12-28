@@ -46,6 +46,7 @@
       url: document.getElementById("view-url"),
       downloads: document.getElementById("view-downloads"),
       explore: document.getElementById("view-explore"),
+      studio: document.getElementById("view-studio"),
       config: document.getElementById("view-config"),
     },
     exploreTabs: document.getElementById("exploreTabs"),
@@ -69,6 +70,10 @@
     cfgTray: document.getElementById("cfgTray"),
     cfgFallbackAudio: document.getElementById("cfgFallbackAudio"),
     cfgAgyModel: document.getElementById("cfgAgyModel"),
+    cfgPhotoDir: document.getElementById("cfgPhotoDir"),
+    studioDest: document.getElementById("studioDest"),
+    studioList: document.getElementById("studioList"),
+    studioEmpty: document.getElementById("studioEmpty"),
     diagGrid: document.getElementById("diagGrid"),
     toast: document.getElementById("toast"),
   };
@@ -241,6 +246,10 @@
       refreshCookieSessions();
       refreshExploreDestinations();
     }
+    if (name === "studio") {
+      refreshStudioDestinations();
+      refreshStudioJobs();
+    }
   }
 
   function applyConfigToUI(cfg) {
@@ -280,6 +289,30 @@
     });
     if (els.cfgAgyModel && document.activeElement !== els.cfgAgyModel) {
       els.cfgAgyModel.value = cfg.agy_model || "";
+    }
+    if (els.cfgPhotoDir) {
+      els.cfgPhotoDir.value = cfg.photo_output_dir || "";
+    }
+    document.querySelectorAll("#cfgPhotoAi .seg-opt").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pai === (cfg.photo_ai_mode || "hybrid"));
+    });
+    if (cfg.photo_default_bg) {
+      studioState.bg = cfg.photo_default_bg;
+      document.querySelectorAll("#studioBgControl .seg-opt").forEach((b) => {
+        b.classList.toggle("active", b.dataset.sbg === studioState.bg);
+      });
+    }
+    if (cfg.photo_ai_mode) {
+      studioState.aiMode = cfg.photo_ai_mode;
+      document.querySelectorAll("#studioAiControl .seg-opt").forEach((b) => {
+        b.classList.toggle("active", b.dataset.sai === studioState.aiMode);
+      });
+    }
+    if (cfg.photo_dpi) {
+      studioState.dpi = Number(cfg.photo_dpi) === 600 ? 600 : 300;
+      document.querySelectorAll("#studioDpiControl .seg-opt").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.sdpi) === studioState.dpi);
+      });
     }
   }
 
@@ -592,6 +625,8 @@
     focusOmnibox,
     shortcutDownload: (fmt) => triggerBrowserDownload(fmt || "MP3", false),
     refreshCookieSessions,
+    onPhotoJob: (job) => upsertStudioJob(job),
+    onPhotoRemoved: (id) => removeStudioJob(id),
   };
 
   els.tabs.forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
@@ -846,6 +881,12 @@
       els.diagGrid.appendChild(mk(d.ffmpeg_ok, `ffmpeg: ${d.ffmpeg_detail}`));
       els.diagGrid.appendChild(mk(d.node_ok, d.node_ok ? "Node.js: OK" : "Node.js: ausente"));
       els.diagGrid.appendChild(mk(d.gpu_encoder !== "indisponível", `GPU: ${d.gpu_encoder}`));
+      if (d.photo_engine) {
+        els.diagGrid.appendChild(mk(
+          d.photo_engine.skills_ready,
+          `Estúdio Rust: ${d.photo_engine.rayon_threads} threads · Skills ${d.photo_engine.skills_ready ? "OK" : "pendentes"}`
+        ));
+      }
     } catch (e) {
       els.diagGrid.innerHTML = '<span class="diag-badge err">Erro ao verificar sistema</span>';
     }
@@ -879,6 +920,583 @@
   els.cfgFallbackAudio.addEventListener("change", () => {
     window.pywebview.api.update_config({ fallback_direct_audio: els.cfgFallbackAudio.checked });
   });
+  const btnPickPhotoDir = document.getElementById("btnPickPhotoDir");
+  if (btnPickPhotoDir) {
+    btnPickPhotoDir.addEventListener("click", async () => {
+      const p = await window.pywebview.api.photo_pick_output_dir();
+      if (p && els.cfgPhotoDir) els.cfgPhotoDir.value = p;
+    });
+  }
+  document.querySelectorAll("#cfgPhotoAi .seg-opt").forEach((b) => {
+    b.addEventListener("click", () => {
+      window.pywebview.api.update_config({ photo_ai_mode: b.dataset.pai });
+    });
+  });
+
+  // =========================================================================
+  // LanAPP Foto Studio (3x4 Profissional + Melhoria em Lote)
+  // =========================================================================
+  const studioState = {
+    mode: "passport_3x4",
+    aiMode: "hybrid",
+    bg: "white",
+    preset: "print_sharp",
+    dpi: 300,
+    upscale: false,
+    targetRes: "8k",
+    sheetFmt: "pdf",
+    jobs: new Map(),
+    selected: new Set(),
+    cmpJobId: null,
+    cropJobId: null,
+    cropBg: "white",
+    cropBox: { x: 0.2, y: 0.08, w: 0.6, h: 0.8 },
+  };
+
+  function studioPreviewUrl(id, kind) {
+    return `http://lanapp.localhost/photo-preview/${encodeURIComponent(id)}/${kind}?t=${Date.now()}`;
+  }
+
+  async function refreshStudioDestinations() {
+    if (!els.studioDest || !window.pywebview || !window.pywebview.api) return;
+    try {
+      const prev = els.studioDest.value;
+      const list = await window.pywebview.api.get_clients();
+      els.studioDest.replaceChildren();
+      const def = document.createElement("option");
+      def.value = "";
+      def.textContent = i18n.t("studio.dest_default") || "Estúdio";
+      els.studioDest.appendChild(def);
+      (list || []).forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c;
+        opt.textContent = c;
+        els.studioDest.appendChild(opt);
+      });
+      els.studioDest.value = prev;
+    } catch (_) {}
+  }
+
+  async function refreshStudioJobs() {
+    const api = window.pywebview && window.pywebview.api;
+    if (!api || typeof api.photo_get_jobs !== "function") return;
+    try {
+      const list = await api.photo_get_jobs();
+      if (Array.isArray(list)) {
+        list.forEach((j) => upsertStudioJob(j));
+      }
+    } catch (_) {}
+  }
+
+  function removeStudioJob(id) {
+    studioState.jobs.delete(id);
+    studioState.selected.delete(id);
+    const el = els.studioList && els.studioList.querySelector(`[data-pid="${id}"]`);
+    if (el) el.remove();
+    if (els.studioEmpty) {
+      els.studioEmpty.style.display = studioState.jobs.size === 0 ? "flex" : "none";
+    }
+  }
+
+  function upsertStudioJob(job) {
+    if (!job || !job.id || !els.studioList) return;
+    studioState.jobs.set(job.id, job);
+    if (els.studioEmpty) els.studioEmpty.style.display = "none";
+
+    let card = els.studioList.querySelector(`[data-pid="${job.id}"]`);
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "studio-item";
+      card.dataset.pid = job.id;
+      els.studioList.prepend(card);
+    }
+
+    const isDone = job.status === "done";
+    const is3x4 = job.mode === "passport_3x4" || job.mode === "passport3x4";
+    const thumbSrc = isDone ? studioPreviewUrl(job.id, "out") : studioPreviewUrl(job.id, "orig");
+    const checked = studioState.selected.has(job.id) ? "checked" : "";
+    const dpiPill = isDone
+      ? `<span class="studio-pill ${job.low_res_warning ? "warn" : "ok"}">${job.dpi} DPI${job.low_res_warning ? " !" : " ✓"}</span>`
+      : "";
+    const msPill = job.elapsed_ms != null ? `<span class="studio-pill">${job.elapsed_ms} ms</span>` : "";
+    const engPill = `<span class="studio-pill engine">${job.used_engine || "rust"}</span>`;
+    const modePill = `<span class="studio-pill">${is3x4 ? "3×4" : (job.target_resolution ? job.target_resolution.toUpperCase() : "Lote")}</span>`;
+    const pct = Math.max(0, Math.min(100, Math.round((job.progress || 0) * 100)));
+
+    card.innerHTML = `
+      <div class="studio-thumb-wrap">
+        <img class="studio-thumb" src="${thumbSrc}" alt="" onerror="this.style.visibility='hidden'">
+        ${isDone && is3x4 ? `<input type="checkbox" class="studio-sel" data-act="select" ${checked} title="Selecionar para folha de impressão">` : ""}
+      </div>
+      <div class="studio-item-body">
+        <div class="studio-item-title" title="${escapeAttr(job.file_name)}">${escapeHtml(job.file_name)}</div>
+        <div class="studio-meta">${modePill}${engPill}${dpiPill}${msPill}</div>
+        <div class="studio-msg" title="${escapeAttr(job.message || "")}">${escapeHtml(job.message || "")}</div>
+        <div class="studio-prog"><div style="width:${pct}%"></div></div>
+        <div class="studio-item-actions">
+          ${isDone ? `<button class="studio-mini-btn" data-act="compare">Comparar</button>` : ""}
+          ${isDone && is3x4 ? `<button class="studio-mini-btn" data-act="print">Imprimir</button>` : ""}
+          ${isDone && is3x4 ? `<button class="studio-mini-btn" data-act="regen" title="Gerar nova versão ignorando o cache">Refazer</button>` : ""}
+          ${isDone && is3x4 ? `<button class="studio-mini-btn" data-act="crop">Ajustar 3×4</button>` : ""}
+          ${isDone && job.output_path ? `<button class="studio-mini-btn" data-act="open">Pasta</button>` : ""}
+          <button class="studio-mini-btn danger" data-act="remove">Remover</button>
+        </div>
+      </div>
+    `;
+
+    const sel = card.querySelector('[data-act="select"]');
+    if (sel) {
+      sel.addEventListener("change", () => {
+        if (sel.checked) studioState.selected.add(job.id);
+        else studioState.selected.delete(job.id);
+      });
+    }
+    const btnCmp = card.querySelector('[data-act="compare"]');
+    if (btnCmp) btnCmp.addEventListener("click", () => openCompareModal(job));
+    const btnPrintOne = card.querySelector('[data-act="print"]');
+    if (btnPrintOne) btnPrintOne.addEventListener("click", () => openPrintModal([job.id]));
+    const btnRegen = card.querySelector('[data-act="regen"]');
+    if (btnRegen) btnRegen.addEventListener("click", () => window.pywebview.api.photo_regenerate_job(job.id));
+    const btnCrop = card.querySelector('[data-act="crop"]');
+    if (btnCrop) btnCrop.addEventListener("click", () => openCropModal(job));
+    const btnOpen = card.querySelector('[data-act="open"]');
+    if (btnOpen) {
+      btnOpen.addEventListener("click", () => {
+        const folder = (job.output_path || "").replace(/[\\/][^\\/]+$/, "");
+        if (folder) window.pywebview.api.open_folder(folder);
+      });
+    }
+    const btnRm = card.querySelector('[data-act="remove"]');
+    if (btnRm) {
+      btnRm.addEventListener("click", () => window.pywebview.api.photo_remove_job(job.id));
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s || "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  }
+  function escapeAttr(s) {
+    return escapeHtml(s).replace(/"/g, "&quot;");
+  }
+
+  async function enqueueStudioPaths(paths) {
+    if (!Array.isArray(paths) || paths.length === 0) return;
+    const opts = {
+      mode: studioState.mode,
+      ai_mode: studioState.aiMode,
+      preset: studioState.preset,
+      background: studioState.bg,
+      dpi: studioState.dpi,
+      output_dir: els.studioDest ? els.studioDest.value : "",
+      output_format: "jpg",
+      upscale_if_small: studioState.upscale,
+      clothing: (document.getElementById("studioClothing") && document.getElementById("studioClothing").value) || "original",
+      target_resolution: studioState.targetRes || "8k",
+    };
+    const added = await window.pywebview.api.photo_enqueue_batch(paths, opts);
+    const n = Array.isArray(added) ? added.length : 0;
+    showToast(n > 0 ? `${n} foto(s) enviada(s) ao Estúdio!` : "Nenhuma imagem compatível selecionada.");
+  }
+
+  function bindSegGroup(selector, dataKey, onPick) {
+    document.querySelectorAll(`${selector} .seg-opt`).forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll(`${selector} .seg-opt`).forEach((x) => x.classList.toggle("active", x === b));
+        onPick(b.dataset[dataKey]);
+      });
+    });
+  }
+
+  bindSegGroup("#studioModeControl", "smode", (v) => {
+    studioState.mode = v;
+    const o3 = document.getElementById("studioOpts3x4");
+    const oe = document.getElementById("studioOptsEnhance");
+    if (o3) o3.style.display = v === "passport_3x4" ? "flex" : "none";
+    if (oe) oe.style.display = v === "enhance_batch" ? "flex" : "none";
+  });
+  bindSegGroup("#studioAiControl", "sai", (v) => { studioState.aiMode = v; });
+  bindSegGroup("#studioDpiControl", "sdpi", (v) => { studioState.dpi = Number(v) === 600 ? 600 : 300; });
+  bindSegGroup("#studioBgControl", "sbg", (v) => { studioState.bg = v; });
+  bindSegGroup("#studioPresetControl", "spreset", (v) => { studioState.preset = v; });
+  bindSegGroup("#studioResControl", "sres", (v) => { studioState.targetRes = v; });
+  bindSegGroup("#sheetFmtControl", "sfmt", (v) => { studioState.sheetFmt = v; });
+  bindSegGroup("#cropBgControl", "cbg", (v) => { studioState.cropBg = v; });
+
+  const chkUpscale = document.getElementById("chkStudioUpscale");
+  if (chkUpscale) chkUpscale.addEventListener("change", () => { studioState.upscale = chkUpscale.checked; });
+
+  const btnStudioPickFiles = document.getElementById("btnStudioPickFiles");
+  if (btnStudioPickFiles) {
+    btnStudioPickFiles.addEventListener("click", async () => {
+      const files = await window.pywebview.api.photo_pick_files();
+      await enqueueStudioPaths(files);
+    });
+  }
+  const studioDropZone = document.getElementById("studioDropZone");
+  if (studioDropZone) {
+    studioDropZone.addEventListener("click", async (e) => {
+      if (e.target.closest("button")) return;
+      const files = await window.pywebview.api.photo_pick_files();
+      await enqueueStudioPaths(files);
+    });
+    studioDropZone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      studioDropZone.classList.add("dragover");
+    });
+    studioDropZone.addEventListener("dragleave", () => studioDropZone.classList.remove("dragover"));
+    studioDropZone.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      studioDropZone.classList.remove("dragover");
+      showToast("Use 'Selecionar Fotos' para importar em resolução original (cross-platform).");
+    });
+  }
+  const btnStudioPickFolder = document.getElementById("btnStudioPickFolder");
+  if (btnStudioPickFolder) {
+    btnStudioPickFolder.addEventListener("click", async () => {
+      const files = await window.pywebview.api.photo_pick_folder();
+      await enqueueStudioPaths(files);
+    });
+  }
+  const btnStudioOpenOut = document.getElementById("btnStudioOpenOut");
+  if (btnStudioOpenOut) {
+    btnStudioOpenOut.addEventListener("click", () => {
+      window.pywebview.api.photo_open_output_dir(els.studioDest ? els.studioDest.value : "");
+    });
+  }
+  const btnStudioClear = document.getElementById("btnStudioClear");
+  if (btnStudioClear) {
+    btnStudioClear.addEventListener("click", () => window.pywebview.api.photo_clear_done());
+  }
+
+  // Compare Modal (Side-by-Side default + Slider toggle for 1:1 batch comparison)
+  const cmpModal = document.getElementById("studioCompareModal");
+  const cmpSide = document.getElementById("cmpSideBySide");
+  const cmpSideBefore = document.getElementById("cmpSideBefore");
+  const cmpSideAfter = document.getElementById("cmpSideAfter");
+  const cmpBefore = document.getElementById("cmpBefore");
+  const cmpAfter = document.getElementById("cmpAfter");
+  const cmpAfterWrap = document.getElementById("cmpAfterWrap");
+  const cmpHandle = document.getElementById("cmpHandle");
+  const cmpSlider = document.getElementById("cmpSlider");
+  const cmpStage = document.getElementById("cmpStage");
+  const btnCmpLayout = document.getElementById("btnCmpLayout");
+  let cmpUseSlider = false;
+
+  function applyCmpLayout() {
+    if (cmpSide) cmpSide.style.display = cmpUseSlider ? "none" : "grid";
+    if (cmpStage) cmpStage.style.display = cmpUseSlider ? "block" : "none";
+    if (cmpSlider) cmpSlider.style.display = cmpUseSlider ? "block" : "none";
+    if (btnCmpLayout) btnCmpLayout.textContent = cmpUseSlider ? "Lado a Lado" : "Slider";
+  }
+
+  function setCmpSplit(val) {
+    const pct = Math.max(0, Math.min(100, Number(val)));
+    if (cmpAfterWrap) cmpAfterWrap.style.clipPath = `inset(0 0 0 ${pct}%)`;
+    if (cmpHandle) cmpHandle.style.left = `${pct}%`;
+  }
+  function openCompareModal(job) {
+    if (!cmpModal) return;
+    studioState.cmpJobId = job.id;
+    const is3x4 = job.mode === "passport_3x4" || job.mode === "passport3x4";
+    const origUrl = studioPreviewUrl(job.id, "orig");
+    const outUrl = studioPreviewUrl(job.id, "out");
+    document.getElementById("cmpTitle").textContent = `Comparar — ${job.file_name}`;
+    document.getElementById("cmpSub").textContent = `${job.orig_w}×${job.orig_h} → ${job.out_w}×${job.out_h} px · ${job.dpi} DPI · ${job.used_engine}`;
+    if (cmpSideBefore) cmpSideBefore.src = origUrl;
+    if (cmpSideAfter) cmpSideAfter.src = outUrl;
+    cmpBefore.src = origUrl;
+    cmpAfter.src = outUrl;
+    cmpSlider.value = "50";
+    setCmpSplit(50);
+    cmpStage.classList.remove("zoom");
+    if (cmpSide) cmpSide.classList.remove("zoom");
+    cmpUseSlider = !is3x4;
+    applyCmpLayout();
+    cmpModal.style.display = "flex";
+  }
+  const btnCmpRegen = document.getElementById("btnCmpRegen");
+  if (btnCmpRegen) {
+    btnCmpRegen.addEventListener("click", () => {
+      if (!studioState.cmpJobId) return;
+      cmpModal.style.display = "none";
+      window.pywebview.api.photo_regenerate_job(studioState.cmpJobId);
+      showToast("Gerando nova versão em estúdio...");
+    });
+  }
+  if (btnCmpLayout) {
+    btnCmpLayout.addEventListener("click", () => {
+      cmpUseSlider = !cmpUseSlider;
+      applyCmpLayout();
+    });
+  }
+  if (cmpSlider) cmpSlider.addEventListener("input", () => setCmpSplit(cmpSlider.value));
+  const btnCmpZoom = document.getElementById("btnCmpZoom");
+  if (btnCmpZoom) {
+    btnCmpZoom.addEventListener("click", () => {
+      cmpStage.classList.toggle("zoom");
+      if (cmpSide) cmpSide.classList.toggle("zoom");
+      btnCmpZoom.textContent = cmpStage.classList.contains("zoom") ? "Ajustar" : "Zoom 100%";
+    });
+  }
+  const btnCmpClose = document.getElementById("btnCmpClose");
+  if (btnCmpClose) btnCmpClose.addEventListener("click", () => { cmpModal.style.display = "none"; });
+
+  // Crop 3x4 Modal (Biometric Oval + Roll + Live Rust Re-render)
+  const cropModal = document.getElementById("studioCropModal");
+  const cropImg = document.getElementById("cropImg");
+  const cropBoxEl = document.getElementById("cropBox");
+  const cropRoll = document.getElementById("cropRoll");
+  const cropRollVal = document.getElementById("cropRollVal");
+
+  function syncCropBoxDom() {
+    if (!cropBoxEl) return;
+    const b = studioState.cropBox;
+    cropBoxEl.style.left = `${b.x * 100}%`;
+    cropBoxEl.style.top = `${b.y * 100}%`;
+    cropBoxEl.style.width = `${b.w * 100}%`;
+    cropBoxEl.style.height = `${b.h * 100}%`;
+  }
+  function openCropModal(job) {
+    if (!cropModal) return;
+    studioState.cropJobId = job.id;
+    studioState.cropBg = job.background || "white";
+    studioState.cropBox = job.head_box
+      ? { ...job.head_box }
+      : { x: 0.22, y: 0.08, w: 0.56, h: 0.70 };
+    cropRoll.value = String(job.roll_deg || 0);
+    cropRollVal.textContent = `${cropRoll.value}°`;
+    document.querySelectorAll("#cropBgControl .seg-opt").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cbg === studioState.cropBg);
+    });
+    cropImg.src = studioPreviewUrl(job.id, "orig");
+    cropModal.style.display = "flex";
+    syncCropBoxDom();
+  }
+  if (cropRoll) {
+    cropRoll.addEventListener("input", () => {
+      cropRollVal.textContent = `${cropRoll.value}°`;
+      cropImg.style.transform = `rotate(${cropRoll.value}deg)`;
+    });
+  }
+  if (cropBoxEl) {
+    let dragMode = null;
+    let startX = 0, startY = 0, startBox = null;
+    const stage = document.getElementById("cropStage");
+    cropBoxEl.addEventListener("pointerdown", (e) => {
+      dragMode = e.target.id === "cropResize" ? "resize" : "move";
+      startX = e.clientX;
+      startY = e.clientY;
+      startBox = { ...studioState.cropBox };
+      cropBoxEl.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    cropBoxEl.addEventListener("pointermove", (e) => {
+      if (!dragMode || !stage) return;
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dx = (e.clientX - startX) / rect.width;
+      const dy = (e.clientY - startY) / rect.height;
+      if (dragMode === "move") {
+        studioState.cropBox.x = Math.max(0, Math.min(1 - startBox.w, startBox.x + dx));
+        studioState.cropBox.y = Math.max(0, Math.min(1 - startBox.h, startBox.y + dy));
+      } else {
+        studioState.cropBox.w = Math.max(0.15, Math.min(1 - startBox.x, startBox.w + dx));
+        studioState.cropBox.h = Math.max(0.18, Math.min(1 - startBox.y, startBox.h + dy));
+      }
+      syncCropBoxDom();
+    });
+    cropBoxEl.addEventListener("pointerup", () => { dragMode = null; });
+  }
+  const btnCropClose = document.getElementById("btnCropClose");
+  if (btnCropClose) {
+    btnCropClose.addEventListener("click", () => {
+      cropImg.style.transform = "";
+      cropModal.style.display = "none";
+    });
+  }
+  const btnCropApply = document.getElementById("btnCropApply");
+  if (btnCropApply) {
+    btnCropApply.addEventListener("click", async () => {
+      if (!studioState.cropJobId) return;
+      try {
+        await window.pywebview.api.photo_update_crop(
+          studioState.cropJobId,
+          studioState.cropBox,
+          Number(cropRoll.value) || 0,
+          studioState.cropBg
+        );
+        cropImg.style.transform = "";
+        cropModal.style.display = "none";
+        showToast("Corte 3×4 atualizado em Rust!");
+      } catch (err) {
+        showToast(`Erro ao atualizar corte: ${err.message || err}`);
+      }
+    });
+  }
+
+  // Print Preview Modal (A4 top row, 6x 3x4 cm side by side, matching Word layout)
+  const sheetModal = document.getElementById("studioSheetModal");
+  const btnStudioSheet = document.getElementById("btnStudioSheet");
+  const printPrinterSel = document.getElementById("printPrinter");
+  const printQtyInput = document.getElementById("printQtyInput");
+  const printQualitySel = document.getElementById("printQuality");
+  const printPaperSel = document.getElementById("printPaper");
+  const printGapSel = document.getElementById("printGap");
+  const printCopiesInput = document.getElementById("printCopies");
+  const chkSheetCut = document.getElementById("chkSheetCut");
+  const a4PreviewGrid = document.getElementById("a4PreviewGrid");
+  const a4PreviewMeta = document.getElementById("a4PreviewMeta");
+  let printActiveIds = [];
+
+  function getSelected3x4Ids() {
+    const picked = Array.from(studioState.selected).filter((id) => {
+      const j = studioState.jobs.get(id);
+      return j && j.status === "done" && (j.mode === "passport_3x4" || j.mode === "passport3x4");
+    });
+    if (picked.length > 0) return picked;
+    const all = [];
+    studioState.jobs.forEach((j, id) => {
+      if (j.status === "done" && (j.mode === "passport_3x4" || j.mode === "passport3x4")) all.push(id);
+    });
+    return all;
+  }
+
+  function renderA4Preview() {
+    if (!a4PreviewGrid || printActiveIds.length === 0) return;
+    const qty = Math.max(1, Math.min(36, Number(printQtyInput.value) || 6));
+    const gapMm = Number(printGapSel.value) || 0;
+    const cut = chkSheetCut.checked;
+    const gapPct = (gapMm / 180) * 100;
+
+    a4PreviewGrid.style.gap = `${gapPct}%`;
+    a4PreviewGrid.replaceChildren();
+    for (let i = 0; i < qty; i++) {
+      const jid = printActiveIds[i % printActiveIds.length];
+      const slot = document.createElement("div");
+      slot.className = "a4-slot" + (cut ? " cut" : "");
+      const img = document.createElement("img");
+      img.src = studioPreviewUrl(jid, "out");
+      img.alt = "";
+      slot.appendChild(img);
+      a4PreviewGrid.appendChild(slot);
+    }
+    const rows = Math.ceil(qty / 6);
+    if (a4PreviewMeta) {
+      a4PreviewMeta.textContent = `A4 (210 × 297 mm) · ${qty} foto(s) × 3,0 × 4,0 cm · ${rows} linha(s)`;
+    }
+  }
+
+  async function refreshPrinters() {
+    if (!printPrinterSel || !window.pywebview || !window.pywebview.api) return;
+    try {
+      const prev = printPrinterSel.value;
+      const list = await window.pywebview.api.photo_list_printers();
+      printPrinterSel.replaceChildren();
+      if (!Array.isArray(list) || list.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "Nenhuma impressora encontrada";
+        printPrinterSel.appendChild(opt);
+        return;
+      }
+      let defName = "";
+      list.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.is_default ? `${p.name} (Padrão)` : p.name;
+        if (p.is_default) defName = p.name;
+        printPrinterSel.appendChild(opt);
+      });
+      printPrinterSel.value = prev && list.some((p) => p.name === prev) ? prev : (defName || list[0].name);
+    } catch (_) {}
+  }
+
+  function openPrintModal(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      showToast("Conclua ao menos uma foto 3×4 primeiro.");
+      return;
+    }
+    printActiveIds = ids;
+    document.getElementById("sheetSelInfo").textContent = `${ids.length} foto(s) selecionada(s) · Layout A4 (6 por linha no topo, 3×4 cm reais)`;
+    sheetModal.style.display = "flex";
+    renderA4Preview();
+    refreshPrinters();
+  }
+
+  if (btnStudioSheet) {
+    btnStudioSheet.addEventListener("click", () => openPrintModal(getSelected3x4Ids()));
+  }
+  const btnSheetClose = document.getElementById("btnSheetClose");
+  if (btnSheetClose) btnSheetClose.addEventListener("click", () => { sheetModal.style.display = "none"; });
+
+  document.querySelectorAll("#printQtyQuick .seg-opt").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#printQtyQuick .seg-opt").forEach((x) => x.classList.toggle("active", x === b));
+      printQtyInput.value = b.dataset.qty;
+      renderA4Preview();
+    });
+  });
+  if (printQtyInput) {
+    printQtyInput.addEventListener("input", () => {
+      document.querySelectorAll("#printQtyQuick .seg-opt").forEach((x) => {
+        x.classList.toggle("active", x.dataset.qty === String(printQtyInput.value));
+      });
+      renderA4Preview();
+    });
+  }
+  if (printGapSel) printGapSel.addEventListener("change", renderA4Preview);
+  if (chkSheetCut) chkSheetCut.addEventListener("change", renderA4Preview);
+
+  const btnPrintRefresh = document.getElementById("btnPrintRefresh");
+  if (btnPrintRefresh) btnPrintRefresh.addEventListener("click", refreshPrinters);
+  const btnPrintDriver = document.getElementById("btnPrintDriver");
+  if (btnPrintDriver) {
+    btnPrintDriver.addEventListener("click", async () => {
+      const p = printPrinterSel ? printPrinterSel.value : "";
+      if (!p) { showToast("Selecione uma impressora."); return; }
+      try {
+        await window.pywebview.api.photo_open_printer_prefs(p);
+      } catch (err) {
+        showToast(err.message || String(err));
+      }
+    });
+  }
+
+  async function runPrintOrPdf(savePdfOnly) {
+    if (printActiveIds.length === 0) return;
+    const opts = {
+      printer: printPrinterSel ? printPrinterSel.value : "",
+      copies: Math.max(1, Math.min(20, Number(printCopiesInput.value) || 1)),
+      quality: printQualitySel ? printQualitySel.value : "high",
+      paper: printPaperSel ? printPaperSel.value : "photo",
+      total_slots: Math.max(1, Math.min(36, Number(printQtyInput.value) || 6)),
+      gap_mm: Number(printGapSel.value) || 0,
+      cut_lines: chkSheetCut.checked,
+    };
+    const btn = savePdfOnly ? document.getElementById("btnPrintSavePdf") : document.getElementById("btnSheetExport");
+    const oldText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = savePdfOnly ? "Gerando..." : "Imprimindo..."; }
+    try {
+      await window.pywebview.api.photo_print_a4(
+        printActiveIds,
+        opts,
+        studioState.dpi,
+        savePdfOnly,
+        els.studioDest ? els.studioDest.value : ""
+      );
+      sheetModal.style.display = "none";
+      showToast(savePdfOnly ? "PDF A4 gerado em escala real!" : `Enviado para ${opts.printer || "impressora padrão"}!`);
+    } catch (err) {
+      showToast(`Erro: ${err.message || err}`);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = oldText; }
+    }
+  }
+
+  const btnSheetExport = document.getElementById("btnSheetExport");
+  if (btnSheetExport) btnSheetExport.addEventListener("click", () => runPrintOrPdf(false));
+  const btnPrintSavePdf = document.getElementById("btnPrintSavePdf");
+  if (btnPrintSavePdf) btnPrintSavePdf.addEventListener("click", () => runPrintOrPdf(true));
 
   async function init() {
     moveNavIndicator(document.querySelector(".seg-tab.active"));

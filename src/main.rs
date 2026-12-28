@@ -24,6 +24,13 @@ use wry::{http, Rect, WebView, WebViewBuilder};
 use webhook_musicas::config::{default_base_dir, AppConfig, EnvConfig};
 use webhook_musicas::db::Database;
 use webhook_musicas::downloader;
+use webhook_musicas::photo::{
+    self,
+    agy_vision,
+    passport::{HeadBox, PhotoBackground},
+    skills,
+    PhotoBatchOptions, PhotoEngine, PhotoEvent,
+};
 use webhook_musicas::queue::{DownloadQueue, QueueEvent};
 use webhook_musicas::url_utils;
 
@@ -65,6 +72,7 @@ enum UserEvent {
     EvalMain(String),
     EvalBrowserTab { tab_id: u64, js: String },
     Queue(QueueEvent),
+    Photo(PhotoEvent),
     ConfigUpdated(AppConfig),
     Toast(String),
     Shutdown,
@@ -99,10 +107,17 @@ fn main() {
     let cfg = AppConfig::load(&config_path, &base_dir);
     let _ = cfg.quick_dir(&base_dir);
     let _ = cfg.clients_dir_path(&base_dir);
+    let _ = cfg.photo_dir(&base_dir);
 
     let config = Arc::new(RwLock::new(cfg.clone()));
     let db = Database::open(&base_dir.join("processados.db")).expect("SQLite init failed");
     let db_for_shutdown = db.clone();
+    let photo_engine = PhotoEngine::new(
+        base_dir.clone(),
+        env.clone(),
+        Some(db.clone()),
+        cfg.photo_threads,
+    );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -124,6 +139,7 @@ fn main() {
         if restored > 0 {
             info!("Fila restaurada do SQLite: {restored} itens pendentes (iniciada pausada por segurança).");
         }
+        photo_engine.set_agy_model(&cfg.agy_model).await;
         q
     });
 
@@ -214,6 +230,19 @@ fn main() {
         });
     }
 
+    // Subscreve eventos do Estúdio de Fotos
+    {
+        let mut prx = photo_engine.subscribe();
+        let proxy = proxy.clone();
+        rt.spawn(async move {
+            while let Ok(ev) = prx.recv().await {
+                if proxy.send_event(UserEvent::Photo(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     let main_window = WindowBuilder::new()
         .with_title(APP_TITLE)
         .with_inner_size(LogicalSize::new(1060.0, 730.0))
@@ -227,6 +256,7 @@ fn main() {
         &main_window,
         &rt,
         Arc::clone(&queue),
+        Arc::clone(&photo_engine),
         Arc::clone(&config),
         config_path.clone(),
         base_dir.clone(),
@@ -834,6 +864,28 @@ fn main() {
                     }
                 }
 
+                UserEvent::Photo(pev) => {
+                    if !main_visible {
+                        return;
+                    }
+                    match pev {
+                        PhotoEvent::Updated(snap) => {
+                            if let Ok(j) = serde_json::to_string(&snap) {
+                                let _ = main_webview.evaluate_script(&format!(
+                                    "window.__lanapp && window.__lanapp.onPhotoJob({j});"
+                                ));
+                            }
+                        }
+                        PhotoEvent::Removed(id) => {
+                            if let Ok(j) = serde_json::to_string(&id) {
+                                let _ = main_webview.evaluate_script(&format!(
+                                    "window.__lanapp && window.__lanapp.onPhotoRemoved({j});"
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 UserEvent::ConfigUpdated(new_cfg) => {
                     if new_cfg.theme != last_theme {
                         last_theme = new_cfg.theme.clone();
@@ -1088,6 +1140,7 @@ fn build_main_webview(
     window: &Window,
     rt: &tokio::runtime::Runtime,
     queue: Arc<DownloadQueue>,
+    photo_engine: Arc<PhotoEngine>,
     config: Arc<RwLock<AppConfig>>,
     config_path: PathBuf,
     base_dir: PathBuf,
@@ -1097,6 +1150,7 @@ fn build_main_webview(
     const INDEX_HTML: &str = include_str!("../ui/index.html");
     const STYLES_CSS: &str = include_str!("../ui/styles.css");
     const APP_JS: &str = include_str!("../ui/app.js");
+    const I18N_JS: &str = include_str!("../ui/i18n.js");
 
     let handle = rt.handle().clone();
     let sf = window.scale_factor();
@@ -1105,14 +1159,49 @@ fn build_main_webview(
         position: LogicalPosition::new(0.0, 0.0).into(),
         size: LogicalSize::new(init_log.width.max(1.0), init_log.height.max(1.0)).into(),
     };
+    let preview_base = base_dir.clone();
 
     let webview = WebViewBuilder::new()
         .with_bounds(init_bounds)
-        .with_custom_protocol("lanapp".into(), |_id, request| {
+        .with_custom_protocol("lanapp".into(), move |_id, request| {
             let path = request.uri().path();
+            if let Some(rest) = path.strip_prefix("/photo-preview/") {
+                let mut parts = rest.splitn(2, '/');
+                let job_id = parts.next().unwrap_or("");
+                let kind = parts.next().unwrap_or("orig");
+                let safe_id = job_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric())
+                    && !job_id.is_empty();
+                if safe_id {
+                    let fname = if kind.starts_with("out") {
+                        "out.jpg"
+                    } else {
+                        "orig.jpg"
+                    };
+                    let fpath = preview_base
+                        .join("_temp")
+                        .join("photo_preview")
+                        .join(job_id)
+                        .join(fname);
+                    if let Ok(bytes) = std::fs::read(&fpath) {
+                        return http::Response::builder()
+                            .status(200)
+                            .header(http::header::CONTENT_TYPE, "image/jpeg")
+                            .header(http::header::CACHE_CONTROL, "no-store")
+                            .body(std::borrow::Cow::Owned(bytes))
+                            .unwrap();
+                    }
+                }
+                return http::Response::builder()
+                    .status(404)
+                    .body(std::borrow::Cow::Borrowed(&b""[..]))
+                    .unwrap();
+            }
             let (body, mime) = match path {
                 "/styles.css" => (STYLES_CSS.as_bytes(), "text/css; charset=utf-8"),
                 "/app.js" => (APP_JS.as_bytes(), "application/javascript; charset=utf-8"),
+                "/i18n.js" => (I18N_JS.as_bytes(), "application/javascript; charset=utf-8"),
                 _ => (INDEX_HTML.as_bytes(), "text/html; charset=utf-8"),
             };
             http::Response::builder()
@@ -1128,6 +1217,7 @@ fn build_main_webview(
                 return;
             };
             let q = Arc::clone(&queue);
+            let pe = Arc::clone(&photo_engine);
             let cfg_ref = Arc::clone(&config);
             let cfg_path = config_path.clone();
             let base = base_dir.clone();
@@ -1139,6 +1229,7 @@ fn build_main_webview(
                     &msg.method,
                     &msg.args,
                     &q,
+                    &pe,
                     &cfg_ref,
                     &cfg_path,
                     &base,
@@ -1170,6 +1261,7 @@ async fn handle_main_ipc(
     method: &str,
     args: &[Value],
     queue: &Arc<DownloadQueue>,
+    photo_engine: &Arc<PhotoEngine>,
     config: &Arc<RwLock<AppConfig>>,
     config_path: &Path,
     base_dir: &Path,
@@ -1312,7 +1404,263 @@ async fn handle_main_ipc(
         }
         "get_diagnostics" => {
             let diag = downloader::check_system_health(env).await;
-            Ok(serde_json::to_value(diag)?)
+            let photo_cap = agy_vision::check_static_capabilities(env, base_dir);
+            let mut val = serde_json::to_value(diag)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "photo_engine".to_string(),
+                    json!({
+                        "rayon_threads": photo::active_rayon_threads(),
+                        "skills_ready": photo_cap.skills_ready,
+                        "agy_cli_found": photo_cap.cli_found,
+                        "detail": photo_cap.detail,
+                    }),
+                );
+            }
+            Ok(val)
+        }
+        "photo_pick_files" => {
+            let cur = {
+                let c = config.read().unwrap();
+                c.photo_dir(base_dir)
+                    .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+            };
+            let files = tokio::task::spawn_blocking(move || platform::pick_image_files_dialog(&cur))
+                .await
+                .unwrap_or_default();
+            Ok(json!(files))
+        }
+        "photo_pick_folder" => {
+            let cur = {
+                let c = config.read().unwrap();
+                c.photo_dir(base_dir)
+                    .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+            };
+            let chosen = tokio::task::spawn_blocking(move || platform::pick_folder_dialog(&cur))
+                .await
+                .ok()
+                .flatten();
+            let files = if let Some(folder) = chosen {
+                photo::collect_images_in_folder(Path::new(&folder), 200)
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            Ok(json!(files))
+        }
+        "photo_enqueue_batch" => {
+            let raw_paths = args
+                .first()
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let opts_val = args.get(1).cloned().unwrap_or(json!({}));
+            let mut opts: PhotoBatchOptions = serde_json::from_value(opts_val).unwrap_or(PhotoBatchOptions {
+                mode: photo::PhotoMode::Passport3x4,
+                ai_mode: photo::PhotoAiMode::Hybrid,
+                preset: photo::enhance::PhotoPreset::PrintSharp,
+                background: PhotoBackground::White,
+                dpi: 300,
+                output_dir: None,
+                output_format: None,
+                upscale_if_small: false,
+                clothing: "original".to_string(),
+                target_resolution: "8k".to_string(),
+            });
+            // Resolve destination: empty => photo_output_dir; client name => clientes/<name>/fotos
+            let dest_hint = opts.output_dir.clone().unwrap_or_default();
+            let dest_path = {
+                let c = config.read().unwrap();
+                let trimmed = url_utils::sanitizar_texto(&dest_hint);
+                if trimmed.is_empty() {
+                    c.photo_dir(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+                } else {
+                    c.clients_dir_path(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("clientes"))
+                        .join(trimmed)
+                        .join("fotos")
+                }
+            };
+            opts.output_dir = Some(dest_path.to_string_lossy().into_owned());
+            let paths: Vec<PathBuf> = raw_paths
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(PathBuf::from)
+                .collect();
+            let added = photo_engine.enqueue_batch(paths, opts).await;
+            Ok(serde_json::to_value(added)?)
+        }
+        "photo_get_jobs" => {
+            let list = photo_engine.list_jobs().await;
+            Ok(serde_json::to_value(list)?)
+        }
+        "photo_cancel_job" => {
+            let id = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            Ok(json!(photo_engine.cancel_job(id).await))
+        }
+        "photo_remove_job" => {
+            let id = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            Ok(json!(photo_engine.remove_job(id).await))
+        }
+        "photo_regenerate_job" => {
+            let id = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            photo_engine.regenerate_job(id).await?;
+            Ok(json!(true))
+        }
+        "photo_clear_done" => {
+            photo_engine.clear_done().await;
+            Ok(json!(true))
+        }
+        "photo_update_crop" => {
+            let id = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let hb: Option<HeadBox> = args
+                .get(1)
+                .and_then(|v| serde_json::from_value::<HeadBox>(v.clone()).ok());
+            let roll = args.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let bg = args
+                .get(3)
+                .and_then(|v| v.as_str())
+                .map(PhotoBackground::from_str_lossy)
+                .unwrap_or(PhotoBackground::White);
+            let snap = photo_engine.update_crop(id, hb, roll, bg).await?;
+            Ok(serde_json::to_value(snap)?)
+        }
+        "photo_export_sheet" => {
+            let ids: Vec<String> = args
+                .first()
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let layout = args.get(1).and_then(|v| v.as_str()).unwrap_or("10x15_8");
+            let fmt = args.get(2).and_then(|v| v.as_str()).unwrap_or("pdf");
+            let fill = args.get(3).and_then(|v| v.as_bool()).unwrap_or(true);
+            let cut = args.get(4).and_then(|v| v.as_bool()).unwrap_or(true);
+            let dpi = args.get(5).and_then(|v| v.as_u64()).unwrap_or(300) as u32;
+            let dest_hint = args.get(6).and_then(|v| v.as_str()).unwrap_or("");
+            let out_dir = {
+                let c = config.read().unwrap();
+                let trimmed = url_utils::sanitizar_texto(dest_hint);
+                if trimmed.is_empty() {
+                    c.photo_dir(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+                } else {
+                    c.clients_dir_path(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("clientes"))
+                        .join(trimmed)
+                        .join("fotos")
+                }
+            };
+            let saved = photo_engine
+                .export_sheet(&ids, layout, fmt, fill, cut, dpi, Some(&out_dir))
+                .await?;
+            if let Some(parent) = saved.parent() {
+                platform::open_folder(parent);
+            }
+            Ok(json!(saved.to_string_lossy()))
+        }
+        "photo_open_output_dir" => {
+            let dest_hint = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let dir = {
+                let c = config.read().unwrap();
+                let trimmed = url_utils::sanitizar_texto(dest_hint);
+                if trimmed.is_empty() {
+                    c.photo_dir(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+                } else {
+                    let p = c
+                        .clients_dir_path(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("clientes"))
+                        .join(trimmed)
+                        .join("fotos");
+                    let _ = std::fs::create_dir_all(&p);
+                    p
+                }
+            };
+            platform::open_folder(&dir);
+            Ok(Value::Null)
+        }
+        "photo_pick_output_dir" => {
+            let cur = {
+                let c = config.read().unwrap();
+                c.photo_dir(base_dir)
+                    .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+            };
+            let chosen = tokio::task::spawn_blocking(move || platform::pick_folder_dialog(&cur))
+                .await
+                .ok()
+                .flatten();
+            if let Some(ref path_str) = chosen {
+                let updated = {
+                    let mut c = config.write().unwrap();
+                    c.photo_output_dir = path_str.clone();
+                    let _ = c.save(config_path);
+                    c.clone()
+                };
+                let _ = proxy.send_event(UserEvent::ConfigUpdated(updated));
+            }
+            Ok(Value::String(chosen.unwrap_or_default()))
+        }
+        "photo_probe_agy" => {
+            let cap = agy_vision::check_static_capabilities(env, base_dir);
+            let _ = skills::ensure_studio_skills(base_dir);
+            Ok(serde_json::to_value(cap)?)
+        }
+        "photo_list_printers" => {
+            let list = tokio::task::spawn_blocking(photo::print::list_printers)
+                .await
+                .unwrap_or_default();
+            Ok(serde_json::to_value(list)?)
+        }
+        "photo_print_a4" => {
+            let ids: Vec<String> = args
+                .first()
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts_val = args.get(1).cloned().unwrap_or(json!({}));
+            let opts: photo::print::PrintOptions = serde_json::from_value(opts_val)?;
+            let dpi = args.get(2).and_then(|v| v.as_u64()).unwrap_or(300) as u32;
+            let save_pdf_only = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+            let dest_hint = args.get(4).and_then(|v| v.as_str()).unwrap_or("");
+            let out_dir = {
+                let c = config.read().unwrap();
+                let trimmed = url_utils::sanitizar_texto(dest_hint);
+                if trimmed.is_empty() {
+                    c.photo_dir(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("fotos_studio"))
+                } else {
+                    c.clients_dir_path(base_dir)
+                        .unwrap_or_else(|_| base_dir.join("clientes"))
+                        .join(trimmed)
+                        .join("fotos")
+                }
+            };
+            let path = photo_engine
+                .build_and_print_a4(&ids, &opts, dpi, Some(&out_dir), !save_pdf_only)
+                .await?;
+            if save_pdf_only {
+                if let Some(parent) = path.parent() {
+                    platform::open_folder(parent);
+                }
+            }
+            Ok(json!(path.to_string_lossy()))
+        }
+        "photo_open_printer_prefs" => {
+            let printer = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            tokio::task::spawn_blocking(move || photo::print::open_printer_preferences(&printer))
+                .await??;
+            Ok(json!(true))
         }
         "cleanup_storage" => {
             let freed_bytes = downloader::limpar_caches_e_calcular_economia(base_dir);
@@ -1401,6 +1749,7 @@ async fn handle_main_ipc(
                     &updated.agy_model,
                 )
                 .await;
+            photo_engine.set_agy_model(&updated.agy_model).await;
             let _ = proxy.send_event(UserEvent::ConfigUpdated(updated.clone()));
             Ok(serde_json::to_value(&updated)?)
         }
@@ -1585,7 +1934,23 @@ const MAIN_BRIDGE_JS: &str = r#"
     'browser_reload',
     'browser_home',
     'browser_sync_cookies',
-    'browser_download'
+    'browser_download',
+    'photo_pick_files',
+    'photo_pick_folder',
+    'photo_enqueue_batch',
+    'photo_get_jobs',
+    'photo_cancel_job',
+    'photo_remove_job',
+    'photo_regenerate_job',
+    'photo_clear_done',
+    'photo_update_crop',
+    'photo_export_sheet',
+    'photo_open_output_dir',
+    'photo_pick_output_dir',
+    'photo_probe_agy',
+    'photo_list_printers',
+    'photo_print_a4',
+    'photo_open_printer_prefs'
   ];
 
   const api = {};

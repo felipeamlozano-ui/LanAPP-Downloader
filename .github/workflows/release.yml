@@ -123,7 +123,7 @@ jobs:
         run: |
           chmod +x installer/macos/build_dmg.sh
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.1.2"; fi
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.2.0"; fi
           ./installer/macos/build_dmg.sh target/release/webhook_musicas-universal "$VERSION"
 
       - name: Upload macOS artifacts
@@ -169,7 +169,7 @@ jobs:
         run: |
           chmod +x installer/linux/build_appimage.sh
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.1.2"; fi
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.2.0"; fi
           ./installer/linux/build_appimage.sh target/release/webhook_musicas "$VERSION"
 
       - name: Upload Linux artifacts

@@ -1,6 +1,6 @@
 [package]
 name = "webhook_musicas"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "LanAPP - Captura, fila e download de músicas e vídeos (MP3/MP4)"
 
@@ -24,7 +24,11 @@ uuid = { version = "1", features = ["v4"] }
 tao = "0.30"
 wry = "0.47"
 tray-icon = "0.19"
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp", "bmp", "tiff"] }
+rayon = "1.10"
+fast_image_resize = { version = "5", features = ["image"] }
+kamadak-exif = "0.5"
+sha2 = "0.10"
 directories = "5"
 arboard = "3"
 rfd = "0.15"

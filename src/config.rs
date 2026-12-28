@@ -19,6 +19,11 @@ pub struct AppConfig {
     pub mp3_bitrate: String,
     pub mp4_max_height: u32,
     pub agy_model: String,
+    pub photo_output_dir: String,
+    pub photo_dpi: u32,
+    pub photo_default_bg: String,
+    pub photo_ai_mode: String,
+    pub photo_threads: usize,
 }
 
 impl Default for AppConfig {
@@ -58,6 +63,11 @@ impl AppConfig {
             mp3_bitrate: "192k".to_string(),
             mp4_max_height: 720,
             agy_model: String::new(),
+            photo_output_dir: base.join("fotos_studio").to_string_lossy().into_owned(),
+            photo_dpi: 300,
+            photo_default_bg: "white".to_string(),
+            photo_ai_mode: "hybrid".to_string(),
+            photo_threads: 0,
         }
     }
 
@@ -84,6 +94,18 @@ impl AppConfig {
             self.mp4_max_height = 720;
         }
         self.agy_model = self.agy_model.trim().to_string();
+        if self.photo_dpi != 600 {
+            self.photo_dpi = 300;
+        }
+        match self.photo_default_bg.as_str() {
+            "white" | "gray" | "blue" | "original" => {}
+            _ => self.photo_default_bg = "white".to_string(),
+        }
+        match self.photo_ai_mode.as_str() {
+            "hybrid" | "agy_generative" | "local_fast" => {}
+            _ => self.photo_ai_mode = "hybrid".to_string(),
+        }
+        self.photo_threads = self.photo_threads.min(8);
     }
 
     pub fn load(path: &Path, base: &Path) -> Self {
@@ -156,6 +178,21 @@ impl AppConfig {
         if let Some(v) = obj.get("agy_model").and_then(|v| v.as_str()) {
             self.agy_model = v.to_string();
         }
+        if let Some(v) = obj.get("photo_output_dir").and_then(|v| v.as_str()) {
+            self.photo_output_dir = v.to_string();
+        }
+        if let Some(v) = obj.get("photo_dpi").and_then(|v| v.as_u64()) {
+            self.photo_dpi = v as u32;
+        }
+        if let Some(v) = obj.get("photo_default_bg").and_then(|v| v.as_str()) {
+            self.photo_default_bg = v.to_string();
+        }
+        if let Some(v) = obj.get("photo_ai_mode").and_then(|v| v.as_str()) {
+            self.photo_ai_mode = v.to_string();
+        }
+        if let Some(v) = obj.get("photo_threads").and_then(|v| v.as_u64()) {
+            self.photo_threads = v as usize;
+        }
         self.normalize();
     }
 
@@ -165,6 +202,10 @@ impl AppConfig {
 
     pub fn clients_dir_path(&self, base: &Path) -> anyhow::Result<PathBuf> {
         resolve_dir(&self.clients_dir, &base.join("clientes"), base)
+    }
+
+    pub fn photo_dir(&self, base: &Path) -> anyhow::Result<PathBuf> {
+        resolve_dir(&self.photo_output_dir, &base.join("fotos_studio"), base)
     }
 }
 
@@ -336,12 +377,20 @@ mod tests {
             "theme": "dark",
             "mp3_bitrate": "320k",
             "mp4_max_height": 1080,
-            "agy_model": "gemini-3.1-pro"
+            "agy_model": "gemini-3.1-pro",
+            "photo_dpi": 600,
+            "photo_default_bg": "blue",
+            "photo_ai_mode": "local_fast",
+            "photo_threads": 99
         }));
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.mp3_bitrate, "320k");
         assert_eq!(cfg.mp4_max_height, 1080);
         assert_eq!(cfg.agy_model, "gemini-3.1-pro");
+        assert_eq!(cfg.photo_dpi, 600);
+        assert_eq!(cfg.photo_default_bg, "blue");
+        assert_eq!(cfg.photo_ai_mode, "local_fast");
+        assert_eq!(cfg.photo_threads, 8);
 
         let _ = std::fs::remove_dir_all(&base);
     }

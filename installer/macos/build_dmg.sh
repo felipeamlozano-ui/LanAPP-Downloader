@@ -11,7 +11,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 APP_NAME="LanAPP"
 BIN_NAME="webhook_musicas"
 BINARY_PATH="${1:-${REPO_ROOT}/target/release/${BIN_NAME}-universal}"
-VERSION="${2:-0.1.2}"
+VERSION="${2:-0.2.0}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 

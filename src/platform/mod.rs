@@ -41,6 +41,22 @@ pub fn pick_folder_dialog(initial: &Path) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+pub fn pick_image_files_dialog(initial: &Path) -> Vec<String> {
+    let mut dialog = rfd::FileDialog::new().add_filter(
+        "Imagens",
+        &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"],
+    );
+    if initial.is_dir() {
+        dialog = dialog.set_directory(initial);
+    }
+    dialog
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
 pub fn configure_webview_env() {
     imp::configure_webview_env();
 }

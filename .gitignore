@@ -16,3 +16,6 @@ __pycache__/
 colagem_*.pdf
 partes/
 installer/dist/
+dist/
+agy_studio/
+fotos_studio/

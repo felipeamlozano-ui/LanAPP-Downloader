@@ -45,6 +45,10 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
           <span data-i18n="nav.explore">Explorar</span>
         </button>
+        <button class="seg-tab" data-tab="studio" role="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span data-i18n="nav.studio">Estúdio</span>
+        </button>
         <button class="seg-tab" data-tab="config" role="tab">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span data-i18n="nav.config">Ajustes</span>
@@ -194,6 +198,89 @@
         </div>
       </section>
 
+      <!-- View: Studio (3x4 + Batch Print Enhancer) -->
+      <section class="view" id="view-studio">
+        <div class="glass-card studio-card">
+          <div class="studio-toolbar">
+            <div class="seg-control" id="studioModeControl">
+              <button class="seg-opt active" data-smode="passport_3x4" data-i18n="studio.mode_3x4">Foto 3×4</button>
+              <button class="seg-opt" data-smode="enhance_batch" data-i18n="studio.mode_enhance">Melhorar Lote</button>
+            </div>
+
+            <div class="seg-control" id="studioAiControl" title="Motor de processamento">
+              <button class="seg-opt active" data-sai="hybrid" data-i18n="studio.ai_hybrid">Híbrido IA</button>
+              <button class="seg-opt" data-sai="agy_generative" data-i18n="studio.ai_studio">IA Estúdio</button>
+              <button class="seg-opt" data-sai="local_fast" data-i18n="studio.ai_fast">Rápido Rust</button>
+            </div>
+
+            <select id="studioDest" class="explore-dest" title="Pasta de destino das fotos">
+              <option value="" data-i18n="studio.dest_default">Estúdio</option>
+            </select>
+
+            <div class="seg-control" id="studioDpiControl">
+              <button class="seg-opt active" data-sdpi="300">300 DPI</button>
+              <button class="seg-opt" data-sdpi="600">600 DPI</button>
+            </div>
+          </div>
+
+          <div class="studio-subbar">
+            <div class="studio-opts-group" id="studioOpts3x4">
+              <span class="studio-label" data-i18n="studio.bg_label">Fundo:</span>
+              <div class="seg-control" id="studioBgControl">
+                <button class="seg-opt active" data-sbg="white" data-i18n="studio.bg_white">Branco</button>
+                <button class="seg-opt" data-sbg="gray" data-i18n="studio.bg_gray">Cinza</button>
+                <button class="seg-opt" data-sbg="blue" data-i18n="studio.bg_blue">Azul</button>
+                <button class="seg-opt" data-sbg="original" data-i18n="studio.bg_orig">Original</button>
+              </div>
+              <span class="studio-label">Roupa:</span>
+              <select id="studioClothing" class="explore-dest" title="Roupa na foto 3×4">
+                <option value="original">Original</option>
+                <option value="white_tshirt">Camiseta Branca Lisa</option>
+                <option value="shirt">Camisa Social</option>
+                <option value="blazer">Blazer / Terno</option>
+              </select>
+              <button class="primary-btn studio-print-btn" id="btnStudioSheet" data-i18n="studio.print_btn">Imprimir</button>
+            </div>
+
+            <div class="studio-opts-group" id="studioOptsEnhance" style="display:none;">
+              <span class="studio-label" data-i18n="studio.preset_label">Preset:</span>
+              <div class="seg-control" id="studioPresetControl">
+                <button class="seg-opt active" data-spreset="print_sharp" data-i18n="studio.preset_print">Impressão</button>
+                <button class="seg-opt" data-spreset="backlit_portrait" data-i18n="studio.preset_backlit">Contraluz</button>
+                <button class="seg-opt" data-spreset="natural_portrait" data-i18n="studio.preset_natural">Retrato</button>
+                <button class="seg-opt" data-spreset="document_crisp" data-i18n="studio.preset_doc">Documento</button>
+              </div>
+              <span class="studio-label">Resolução:</span>
+              <div class="seg-control" id="studioResControl">
+                <button class="seg-opt" data-sres="original">Original</button>
+                <button class="seg-opt" data-sres="4k">4K</button>
+                <button class="seg-opt active" data-sres="8k">8K</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="studio-dropbar" id="studioDropZone">
+            <div class="studio-drop-info">
+              <strong data-i18n="studio.drop_title">Selecione uma ou várias fotos (ou pasta inteira)</strong>
+              <span class="muted" data-i18n="studio.drop_sub">JPG, PNG, WebP, BMP, TIFF · Fidelidade facial garantida · Processamento paralelo Rust</span>
+            </div>
+            <div class="studio-drop-actions">
+              <button class="primary-btn" id="btnStudioPickFiles" data-i18n="studio.pick_files">Selecionar Fotos</button>
+              <button class="pill-btn" id="btnStudioPickFolder" data-i18n="studio.pick_folder">Pasta</button>
+              <button class="pill-btn" id="btnStudioOpenOut" data-i18n="studio.open_out">Abrir Saída</button>
+              <button class="pill-btn danger-soft" id="btnStudioClear" data-i18n="studio.clear">Limpar</button>
+            </div>
+          </div>
+
+          <div class="studio-list" id="studioList">
+            <div class="empty-state" id="studioEmpty">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              <p data-i18n="studio.empty">Clique em Selecionar Fotos para criar fotos 3×4 profissionais ou melhorar qualidade em lote para impressão.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- View: Config -->
       <section class="view" id="view-config">
         <div class="glass-card cfg-card">
@@ -304,6 +391,27 @@
               </div>
             </div>
 
+            <div class="cfg-group">
+              <h3 data-i18n="cfg.photo_dir_title">Estúdio de Fotos — Pasta de Saída</h3>
+              <p class="muted" data-i18n="cfg.photo_dir_sub">Destino padrão das fotos 3×4, folhas de impressão e imagens melhoradas</p>
+              <div class="folder-picker">
+                <input id="cfgPhotoDir" type="text" class="glass-input" readonly>
+                <button class="pill-btn" id="btnPickPhotoDir" data-i18n="cfg.pick_dir">Alterar Pasta</button>
+              </div>
+            </div>
+
+            <div class="cfg-group row-between">
+              <div>
+                <h3 data-i18n="cfg.photo_ai_title">Estúdio — Motor Padrão</h3>
+                <p class="muted" data-i18n="cfg.photo_ai_sub">Híbrido mantém 100% da fidelidade facial; IA Estúdio troca fundo via agy; Rápido Rust é offline</p>
+              </div>
+              <div class="seg-control" id="cfgPhotoAi">
+                <button class="seg-opt" data-pai="hybrid">Híbrido</button>
+                <button class="seg-opt" data-pai="agy_generative">IA Estúdio</button>
+                <button class="seg-opt" data-pai="local_fast">Rust</button>
+              </div>
+            </div>
+
             <div class="cfg-group diag-card">
               <div class="row-between">
                 <div>
@@ -323,6 +431,162 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <div class="studio-modal" id="studioCompareModal" style="display:none;">
+    <div class="studio-modal-box wide glass-card">
+      <div class="studio-modal-head">
+        <div>
+          <h3 id="cmpTitle">Comparar Antes / Depois</h3>
+          <p class="muted" id="cmpSub">Arraste a barra para verificar fidelidade facial, iluminação e nitidez</p>
+        </div>
+        <div class="studio-modal-btns">
+          <button class="pill-btn" id="btnCmpRegen">Refazer</button>
+          <button class="pill-btn" id="btnCmpLayout">Slider</button>
+          <button class="pill-btn" id="btnCmpZoom">Zoom 100%</button>
+          <button class="pill-btn" id="btnCmpClose">Fechar</button>
+        </div>
+      </div>
+      <div class="cmp-side-by-side" id="cmpSideBySide">
+        <div class="cmp-pane">
+          <span class="cmp-pane-label">Antes</span>
+          <img id="cmpSideBefore" alt="Antes" draggable="false">
+        </div>
+        <div class="cmp-pane">
+          <span class="cmp-pane-label after">Depois</span>
+          <img id="cmpSideAfter" alt="Depois" draggable="false">
+        </div>
+      </div>
+      <div class="cmp-stage" id="cmpStage" style="display:none;">
+        <img id="cmpBefore" alt="Antes" draggable="false">
+        <div class="cmp-after-wrap" id="cmpAfterWrap">
+          <img id="cmpAfter" alt="Depois" draggable="false">
+        </div>
+        <div class="cmp-handle" id="cmpHandle"></div>
+        <span class="cmp-badge left">Antes</span>
+        <span class="cmp-badge right">Depois</span>
+      </div>
+      <input type="range" id="cmpSlider" min="0" max="100" value="50" class="cmp-slider" style="display:none;">
+    </div>
+  </div>
+
+  <div class="studio-modal" id="studioCropModal" style="display:none;">
+    <div class="studio-modal-box glass-card">
+      <div class="studio-modal-head">
+        <div>
+          <h3>Ajustar Corte 3×4 (Guia Biométrica)</h3>
+          <p class="muted">Enquadre a cabeça dentro da oval mantendo olhos na linha tracejada</p>
+        </div>
+        <button class="pill-btn" id="btnCropClose">Fechar</button>
+      </div>
+      <div class="crop-stage-wrap">
+        <div class="crop-stage" id="cropStage">
+          <img id="cropImg" alt="Preview" draggable="false">
+          <div class="crop-box" id="cropBox">
+            <div class="crop-oval"></div>
+            <div class="crop-eyeline"></div>
+            <div class="crop-resize" id="cropResize"></div>
+          </div>
+        </div>
+      </div>
+      <div class="crop-controls">
+        <label class="crop-ctrl">
+          <span>Inclinação: <strong id="cropRollVal">0°</strong></span>
+          <input type="range" id="cropRoll" min="-8" max="8" step="0.5" value="0">
+        </label>
+        <div class="seg-control" id="cropBgControl">
+          <button class="seg-opt" data-cbg="white">Branco</button>
+          <button class="seg-opt" data-cbg="gray">Cinza</button>
+          <button class="seg-opt" data-cbg="blue">Azul</button>
+          <button class="seg-opt" data-cbg="original">Original</button>
+        </div>
+        <button class="primary-btn" id="btnCropApply">Aplicar em Rust</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="studio-modal" id="studioSheetModal" style="display:none;">
+    <div class="studio-modal-box print-modal glass-card">
+      <div class="studio-modal-head">
+        <div>
+          <h3>Imprimir Fotos 3×4 (A4 · Escala Real 3×4 cm)</h3>
+          <p class="muted" id="sheetSelInfo">Pré-visualização exata da folha A4 (até 6 fotos em linha no topo)</p>
+        </div>
+        <button class="pill-btn" id="btnSheetClose">Fechar</button>
+      </div>
+      <div class="print-modal-grid">
+        <div class="a4-preview-frame">
+          <div class="a4-sheet" id="a4PreviewSheet">
+            <div class="a4-grid" id="a4PreviewGrid"></div>
+          </div>
+          <div class="a4-preview-meta" id="a4PreviewMeta">A4 (210 × 297 mm) · 6 fotos × 3,0 × 4,0 cm</div>
+        </div>
+        <div class="print-controls">
+          <div class="field">
+            <label>Impressora</label>
+            <div class="print-printer-row">
+              <select id="printPrinter" class="glass-input"></select>
+              <button type="button" class="pill-btn" id="btnPrintRefresh" title="Atualizar lista de impressoras">↻</button>
+              <button type="button" class="pill-btn" id="btnPrintDriver" title="Abrir preferências da impressora">Driver</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Quantidade de fotos na folha</label>
+            <div class="print-qty-row">
+              <div class="seg-control" id="printQtyQuick">
+                <button type="button" class="seg-opt" data-qty="2">2</button>
+                <button type="button" class="seg-opt" data-qty="4">4</button>
+                <button type="button" class="seg-opt active" data-qty="6">6</button>
+                <button type="button" class="seg-opt" data-qty="8">8</button>
+                <button type="button" class="seg-opt" data-qty="12">12</button>
+              </div>
+              <input id="printQtyInput" type="number" min="1" max="36" value="6" class="glass-input print-num">
+            </div>
+          </div>
+          <div class="print-row-2">
+            <div class="field">
+              <label>Qualidade</label>
+              <select id="printQuality" class="glass-input">
+                <option value="draft">Rascunho (Rápido)</option>
+                <option value="normal">Normal</option>
+                <option value="high" selected>Alta (Foto 300 DPI)</option>
+                <option value="max">Máxima (600 DPI)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Tipo de Papel</label>
+              <select id="printPaper" class="glass-input">
+                <option value="photo" selected>Papel Fotográfico</option>
+                <option value="glossy">Glossy / Couchê</option>
+                <option value="plain">Papel Comum (A4)</option>
+              </select>
+            </div>
+          </div>
+          <div class="print-row-2">
+            <div class="field">
+              <label>Espaçamento</label>
+              <select id="printGap" class="glass-input">
+                <option value="0" selected>0 mm (coladas)</option>
+                <option value="1">1 mm</option>
+                <option value="2">2 mm</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Cópias da folha</label>
+              <input id="printCopies" type="number" min="1" max="20" value="1" class="glass-input">
+            </div>
+          </div>
+          <label class="pl-toggle">
+            <input type="checkbox" id="chkSheetCut" checked>
+            <span>Mostrar linhas guia de corte sutis</span>
+          </label>
+          <div class="print-actions">
+            <button type="button" class="pill-btn" id="btnPrintSavePdf">Salvar PDF</button>
+            <button type="button" class="primary-btn" id="btnSheetExport">Imprimir Agora</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="toast" id="toast"></div>
